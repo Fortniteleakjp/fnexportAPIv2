@@ -27,6 +27,7 @@ public sealed partial class BuildDiffService
         _historical = historical;
         _liveProvider = liveProvider;
         _manifestService = manifestService;
+        _changelistSweep = new Timer(_ => SweepChangelists(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
     // ------------------------------------------------------------ build resolution

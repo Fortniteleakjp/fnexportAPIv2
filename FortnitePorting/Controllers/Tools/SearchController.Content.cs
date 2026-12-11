@@ -30,7 +30,7 @@ namespace FortnitePorting.Controllers
         /// <param name="ext">Candidate extensions (comma-separated). Empty = the default set (assets .uasset/.umap plus text/config such as .ini/.bin/.json); "*" or "all" = every file.</param>
         /// <param name="caseSensitive">Match case-sensitively (default false).</param>
         /// <param name="maxScan">Maximum number of candidate files to scan (default 3000000 = the whole game, ~40 s; pass a smaller value for a faster partial scan).</param>
-        /// <param name="maxResults">Maximum number of matching files to return (default 50, max 500).</param>
+        /// <param name="maxResults">Maximum number of matching files to return (default 0 = every match).</param>
         /// <param name="snippetsPerFile">Number of snippet lines returned per file (default 3, max 20).</param>
         /// <returns>The matching files and their snippet lines.</returns>
         private IActionResult SearchContent(
@@ -40,7 +40,7 @@ namespace FortnitePorting.Controllers
             string ext = "",
             bool caseSensitive = false,
             int maxScan = 3_000_000,
-            int maxResults = 50,
+            int maxResults = 0,
             int snippetsPerFile = 3,
             CancellationToken cancellationToken = default)
         {
@@ -50,7 +50,8 @@ namespace FortnitePorting.Controllers
             }
 
             maxScan = Math.Clamp(maxScan, 1, 3_000_000);
-            maxResults = Math.Clamp(maxResults, 1, 2000);
+            // 0 (or less) = no limit: every matching file is returned.
+            if (maxResults <= 0) maxResults = int.MaxValue;
             snippetsPerFile = Math.Clamp(snippetsPerFile, 0, 20);
 
             var needle = q.Trim();
@@ -202,10 +203,11 @@ namespace FortnitePorting.Controllers
             }
             var scanned = ordered.Count;
 
-            // Scan in parallel — the per-file cost is dominated by reading/decompressing the package,
-            // which parallelizes well, so a whole-game scan stays tractable. Each match keeps its
-            // priority index so the output remains in priority order.
-            var bag = new ConcurrentBag<(int Order, object Result)>();
+            // Phase 1 — detection. Scan in parallel: the per-file cost is dominated by reading and
+            // decompressing the package, which parallelizes well, so a whole-game scan stays
+            // tractable. Only the priority index of a hit is kept here; nothing is parsed or decoded,
+            // so an unlimited scan holds a few bytes per match instead of a parsed asset.
+            var hitBag = new ConcurrentBag<int>();
             var matchCount = 0;
             var parallelism = ScanParallelism;
             try
@@ -216,42 +218,63 @@ namespace FortnitePorting.Controllers
                     {
                         if (Volatile.Read(ref matchCount) >= maxResults) { state.Stop(); return; }
 
-                        var path = ordered[i];
-
                         // Detect with an allocation-free byte-level scan (no per-file string decode →
                         // far less GC, so the parallel scan actually scales across cores).
-                        if (!RawFileContains(path, needle, caseSensitive)) return;
+                        if (!RawFileContains(ordered[i], needle, caseSensitive)) return;
 
-                        var isPackage = PackageExtensions.Contains(GetExtension(path));
+                        if (Interlocked.Increment(ref matchCount) > maxResults) { state.Stop(); return; }
+                        hitBag.Add(i);
+                    });
+            }
+            catch (OperationCanceledException) { }
+
+            var hits = hitBag.ToArray();
+            Array.Sort(hits);
+            if (hits.Length > maxResults) Array.Resize(ref hits, maxResults);
+            var stoppedAtResultLimit = matchCount > maxResults;
+
+            // Phase 2 — snippets, only for the first SnippetResultLimit hits in priority order. A
+            // snippet means parsing the asset to JSON (or decoding a raw file up to MaxRawBytes), which
+            // is what exhausted the heap when every match of a broad query was parsed; the remaining
+            // hits are returned with their path only.
+            var snippetTargets = snippetsPerFile > 0 ? Math.Min(hits.Length, SnippetResultLimit) : 0;
+            var snippetsFor = new List<string>?[hits.Length];
+            try
+            {
+                Parallel.For(0, snippetTargets,
+                    new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken },
+                    n =>
+                    {
+                        var path = ordered[hits[n]];
                         string? snippetSource = null;
-                        if (isPackage)
+                        if (PackageExtensions.Contains(GetExtension(path)))
                         {
-                            // Upgrade the snippet to a clean parsed JSON view (only matched files are parsed).
+                            // A clean parsed JSON view of the asset reads better than its raw bytes.
                             var json = TryLoadAssetJson(path);
                             if (json != null && json.IndexOf(needle, cmp) >= 0) snippetSource = json;
                         }
                         snippetSource ??= ReadRawTextIfMatches(path, needle, cmp) ?? "(match)";
 
                         var snippets = ExtractSnippets(snippetSource, needle, cmp, snippetsPerFile);
-                        if (snippets.Count == 0 && snippetsPerFile > 0)
-                        {
-                            snippets.Add("(match spans multiple lines)");
-                        }
-
-                        if (Interlocked.Increment(ref matchCount) > maxResults) { state.Stop(); return; }
-                        bag.Add((i, new
-                        {
-                            path,
-                            name = GetFileStem(path),
-                            type = isPackage ? "asset" : "text",
-                            matches = snippets
-                        }));
+                        if (snippets.Count == 0) snippets.Add("(match spans multiple lines)");
+                        snippetsFor[n] = snippets;
                     });
             }
             catch (OperationCanceledException) { }
 
-            var results = bag.OrderBy(x => x.Order).Take(maxResults).Select(x => x.Result).ToList();
-            var stoppedAtResultLimit = matchCount > maxResults;
+            var results = new List<object>(hits.Length);
+            for (var n = 0; n < hits.Length; n++)
+            {
+                var path = ordered[hits[n]];
+                results.Add(new
+                {
+                    path,
+                    name = GetFileStem(path),
+                    type = PackageExtensions.Contains(GetExtension(path)) ? "asset" : "text",
+                    matches = snippetsFor[n] ?? new List<string>()
+                });
+            }
+            var snippetsOmitted = snippetsPerFile > 0 ? hits.Length - snippetTargets : 0;
 
             var payload = new
             {
@@ -274,10 +297,14 @@ namespace FortnitePorting.Controllers
                 // True when not every candidate file was read (hit maxScan, the candidate gather cap,
                 // or stopped at maxResults). Raise maxScan to scan the whole game.
                 truncated = scanCapped || stoppedAtResultLimit || candidateLimitReached,
+                // Matches returned without snippets (only the first snippetResultLimit get them).
+                snippetResultLimit = SnippetResultLimit,
+                snippetsOmitted,
                 parallelism = ScanParallelism,
                 cacheBytesMB = Interlocked.Read(ref _bytesCacheUsed) / (1024 * 1024),
                 cacheFiles = BytesCache.Count,
                 cachedAssetJsonFiles = AssetJsonCache.Count,
+                cacheAssetJsonMB = Interlocked.Read(ref _assetJsonCacheUsed) / (1024 * 1024),
                 resultCount = results.Count,
                 results
             };
@@ -313,7 +340,7 @@ namespace FortnitePorting.Controllers
                 // which is ruinous when a scan parses thousands of matched assets.
                 if (!FileIndex.For(_provider).TryGetFile(path, out var gameFile))
                 {
-                    if (_contentCacheUsable) AssetJsonCache.TryAdd(cacheKey, string.Empty);
+                    if (_contentCacheUsable) AddAssetJson(cacheKey, string.Empty);
                     return null;
                 }
 
@@ -321,7 +348,7 @@ namespace FortnitePorting.Controllers
                 var exports = package.GetExports().ToList();
                 if (exports.Count == 0)
                 {
-                    if (_contentCacheUsable) AssetJsonCache.TryAdd(cacheKey, string.Empty);
+                    if (_contentCacheUsable) AddAssetJson(cacheKey, string.Empty);
                     return null;
                 }
 
@@ -344,15 +371,26 @@ namespace FortnitePorting.Controllers
                 }
 
                 var serialized = array.Count > 0 ? array.ToString(Formatting.Indented) : string.Empty;
-                if (_contentCacheUsable) AssetJsonCache.TryAdd(cacheKey, serialized);
+                if (_contentCacheUsable) AddAssetJson(cacheKey, serialized);
                 return serialized.Length == 0 ? null : serialized;
             }
             catch (Exception ex)
             {
                 _logger.LogDebug(ex, "Content search: failed to load {Path}", path);
-                if (_contentCacheUsable) AssetJsonCache.TryAdd(cacheKey, string.Empty);
+                if (_contentCacheUsable) AddAssetJson(cacheKey, string.Empty);
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Caches a serialized export within AssetJsonCacheBudget; past the budget the JSON is simply
+        /// not cached (the next query re-parses that asset instead of growing the heap).
+        /// </summary>
+        private static void AddAssetJson(string cacheKey, string json)
+        {
+            long size = (long)json.Length * sizeof(char);
+            if (!MemoryGuard.CanGrow || Interlocked.Read(ref _assetJsonCacheUsed) + size > AssetJsonCacheBudget) return;
+            if (AssetJsonCache.TryAdd(cacheKey, json)) Interlocked.Add(ref _assetJsonCacheUsed, size);
         }
 
         /// <summary>

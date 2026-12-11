@@ -135,7 +135,7 @@ docker run -p 3849:3849 \
 | `SKIP_MAPPING` | `false` | Fully skip loading the `.usmap` mappings (lower memory; some assets won't deserialize). |
 | `LOAD_ALL_VFS` | `false` | Mount every VFS file instead of a curated subset. |
 | `SEARCH_THREADS` | (CPU count) | Content-search scan parallelism. Defaults to the logical CPU count (use every core). |
-| `CONTENT_CACHE_MB` | `unlimited` | Cache decompressed bytes read during content search. Unlimited by default until the mounted PAK state changes; set `0` to disable or a positive value to impose an MB limit. |
+| `CONTENT_CACHE_MB` | a quarter of the heap limit | Budget in MB for decompressed bytes cached by content search. `0` disables it, `unlimited` removes the budget. Whatever the setting, it stops growing above 65% heap use and is dropped above 75%. |
 | `SEARCH_CONTENT_CACHE_MINUTES` | `1440` (24h) | Sliding lifetime, in minutes, of a cached content-search response (`/api/v1/search?target=content`). `0` disables the cache. |
 | `SEARCH_PATH_CACHE_MINUTES` | `1440` (24h) | Sliding lifetime, in minutes, of a cached path-search response (`/api/v1/search`). `0` disables the cache. |
 | `SEARCH_CACHE_MAX_MINUTES` | `10080` (7d) | Absolute ceiling on a cached search response, so a repeatedly hit query cannot pin its memory indefinitely. |
@@ -658,7 +658,8 @@ option (a struct the DLLs have wins). Scanning and guessing take about 30 second
 - With a generator built before `--extra`, the mapping without them is returned and `rowStructs.error`/`X-Usmap-Inferred-Error` says why.
 - Run on its own (without the API), `UEFNStaticMappingsGenerator.exe` has the `RowStructInferrer.exe` next to it guess the same
   row structs from the installed game and adds them to its output (`--no-infer` turns it off).
-  `MappingsGeneratoruild.bat libs` puts both into `libs/`. See [MappingsGenerator/README.md](MappingsGenerator/README.md).
+  `MappingsGeneratoruild.bat libs` puts both into `libs/`.
+  Run without arguments, it opens a Japanese menu to pick what to do (generate from the installed UEFN, download the latest UEFN and generate, ...) and the compression. See [MappingsGenerator/README.md](MappingsGenerator/README.md).
 
 `POST /dump`, `POST /dump/uefn` and `POST /dump/local` have been removed. Use `POST /api/v1/mappings/generate` to generate mappings.
 The old JSON, pak scan, merge, process ID and offset parameters have been removed.

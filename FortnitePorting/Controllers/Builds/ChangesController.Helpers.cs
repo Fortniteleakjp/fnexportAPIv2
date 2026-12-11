@@ -15,47 +15,55 @@ public sealed partial class ChangesController
     /// result is recorded on the way out, so the next caller does not pay for it again. This is what
     /// lets an instance that never lived through the update still answer for it.
     /// </para>
+    /// <para>
+    /// Either way the work is done once for all pages. When it fails, that is answered with 503 and
+    /// Retry-After until the delay has passed, rather than being repeated by every page.
+    /// </para>
     /// </summary>
     private (BuildDiff? Diff, IActionResult? Error) ResolveDiff(string fromBuild, string toBuild, bool force = false)
     {
-        var recorded = _diffs.GetOrComposeDiff(fromBuild, toBuild);
-        if (recorded != null)
+        try
         {
-            return (recorded, null);
-        }
-
-        if (_diffs.TryLease(fromBuild, out var fromLease))
-        {
-            using (fromLease)
+            var recorded = _diffs.GetRecordedChangelist(fromBuild, toBuild);
+            if (recorded != null)
             {
-                if (_diffs.TryLease(toBuild, out var toLease))
+                return (recorded, null);
+            }
+
+            if (_diffs.TryLease(fromBuild, out var fromLease))
+            {
+                using (fromLease)
                 {
-                    using (toLease)
+                    if (_diffs.TryLease(toBuild, out var toLease))
                     {
-                        // Containers only one of the two builds can open are left out, so their files
-                        // are absent rather than misreported as added or removed. force keeps them in.
-                        var excluded = force
-                            ? null
-                            : BuildDiffService.AsymmetricContainers(fromLease.Provider, toLease.Provider);
-
-                        var computed = _diffs.Compute(fromLease.Provider, toLease.Provider, fromBuild,
-                            toBuild, excludeArchives: excluded);
-                        Response.Headers["X-Changes-Computed"] = "true";
-
-                        // A forced comparison is known to be distorted by those containers, so it
-                        // answers this request but is never written to the archive where a later caller
-                        // would take it for a sound record.
-                        if (force)
+                        using (toLease)
                         {
-                            Response.Headers["X-Changes-Forced"] = "true";
+                            // Containers only one of the two builds can open are left out, so their files
+                            // are absent rather than misreported as added or removed. force keeps them in.
+                            var computed = _diffs.CompareMounted(fromLease.Provider, toLease.Provider,
+                                fromBuild, toBuild, force);
+                            Response.Headers["X-Changes-Computed"] = "true";
+                            if (force)
+                            {
+                                Response.Headers["X-Changes-Forced"] = "true";
+                            }
+
                             return (computed, null);
                         }
-
-                        _store.SaveDiff(computed);
-                        return (computed, null);
                     }
                 }
             }
+        }
+        catch (ChangelistUnavailableException ex)
+        {
+            Response.Headers.RetryAfter = ((int)Math.Ceiling(ex.RetryAfter.TotalSeconds)).ToString();
+            return (null, StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
+            {
+                Title = "変更リストを一時的に取得できません",
+                Detail = $"{ex.Message} Retry after the delay in the Retry-After header.",
+                Status = StatusCodes.Status503ServiceUnavailable,
+                Extensions = { { "from", fromBuild }, { "to", toBuild } }
+            }));
         }
 
         return (null, NotRecorded(fromBuild, toBuild));

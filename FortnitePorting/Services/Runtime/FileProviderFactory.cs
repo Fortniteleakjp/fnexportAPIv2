@@ -87,7 +87,7 @@ public static class FileProviderFactory
         GC.Collect();
 
         // 7. Load the encryption keys
-        EncryptionKeyLoader.LoadEncryptionKeysAsync(provider, rootDir).GetAwaiter().GetResult();
+        EncryptionKeyLoader.LoadEncryptionKeysAsync(provider, rootDir, manifestService.GameBuild).GetAwaiter().GetResult();
 
         // Clean up memory
         GC.Collect();
@@ -119,6 +119,30 @@ public static class FileProviderFactory
         var diffJobs = new DiffJobService(buildDiffs, buildHistory);
         WireBuildHistory(manifestService, historicalBuilds, buildDiffs);
 
+        // The process restarts on a new build (ManifestService), so the switch is noticed here: when the build
+        // served last time differs, every older build is unmounted and the ones past the retention policy deleted.
+        try
+        {
+            var marker = Path.Combine(rootDir, "live_build");
+            var last = File.Exists(marker) ? File.ReadAllText(marker).Trim() : null;
+            var current = manifestService.GameBuild;
+            if (!string.IsNullOrEmpty(current))
+            {
+                if (!string.IsNullOrEmpty(last) && !string.Equals(last, current, StringComparison.OrdinalIgnoreCase))
+                {
+                    var (_, pruned) = historicalBuilds.DropAllExcept(current);
+                    Console.WriteLine($"New build {current} (was {last}): deleted {pruned.Count} older build(s)" +
+                                      (pruned.Count > 0 ? $" ({string.Join(", ", pruned)})" : ""));
+                    PruneUefnCache(current);
+                }
+                File.WriteAllText(marker, current);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Dropping the older builds failed: {ex.Message}");
+        }
+
         // 11. Print statistics
         PrintStatistics(provider);
 
@@ -136,9 +160,6 @@ public static class FileProviderFactory
             DiffJobs = diffJobs
         };
     }
-
-    /// <summary>Guards against two changelist recordings overlapping (each mounts a whole extra build).</summary>
-    private static int _recordingChangelist;
 
     /// <summary>
     /// Connects the manifest poller to the build history: keep the live build's AES keys archived, and
@@ -166,28 +187,37 @@ public static class FileProviderFactory
 
         manifestService.BuildUpdated = (previousBuild, currentBuild) =>
         {
-            // Recording mounts the replaced build, which takes minutes. Run it off the poll thread so
-            // the next poll — and with it the mapping refresh — is not held up behind it.
-            if (Interlocked.CompareExchange(ref _recordingChangelist, 1, 0) != 0)
+            // A new build is live: stop serving the old ones. Every other build is unmounted, and the old build
+            // is not mounted again to record a changelist, so memory and CPU go to the new build alone. Archived
+            // data is deleted only past the retention policy (BUILD_HISTORY_KEEP, imported builds included).
+            try
             {
-                Console.WriteLine("A changelist recording is already running; skipping this one.");
-                return Task.CompletedTask;
+                var (unloaded, pruned) = historicalBuilds.DropAllExcept(currentBuild);
+                Console.WriteLine($"New build {currentBuild}: unmounted {unloaded.Count} and deleted {pruned.Count} older build(s)" +
+                                  (pruned.Count > 0 ? $" ({string.Join(", ", pruned)})" : ""));
+                PruneUefnCache(currentBuild);
             }
-
-            _ = Task.Run(async () =>
+            catch (Exception ex)
             {
-                try
-                {
-                    await buildDiffs.RecordUpdateAsync(previousBuild, currentBuild);
-                }
-                finally
-                {
-                    Interlocked.Exchange(ref _recordingChangelist, 0);
-                }
-            });
-
+                Console.WriteLine($"Dropping the builds older than {currentBuild} failed: {ex.Message}");
+            }
             return Task.CompletedTask;
         };
+    }
+
+    /// <summary>Deletes UEFN downloads (uefn_cache) of releases older than <paramref name="currentBuild"/>.</summary>
+    private static void PruneUefnCache(string currentBuild)
+    {
+        var dir = Path.Combine(AppPaths.ProjectRoot, "uefn_cache");
+        if (!Directory.Exists(dir) || !Version.TryParse(UefnAesExtractor.VersionOf(currentBuild), out var current)) return;
+        foreach (var file in Directory.GetFiles(dir))
+        {
+            if (Version.TryParse(UefnAesExtractor.VersionOf(Path.GetFileName(file)), out var v) && v < current)
+            {
+                try { File.Delete(file); Console.WriteLine($"✓ Deleted the old UEFN download {Path.GetFileName(file)}"); }
+                catch (Exception ex) { Console.WriteLine($"Could not delete {file}: {ex.Message}"); }
+            }
+        }
     }
 
     /// <summary>
@@ -219,6 +249,10 @@ public static class FileProviderFactory
         bool forceDownload = true)
     {
         var usmapPath = ResolveUsmapPath(rootDir, gameBuild, forceDownload);
+
+        // Our own mapping of this build, made from the UEFN DLLs under wine, in the background beside the
+        // downloaded one; the provider switches to it when it is written (no-op when it already exists).
+        Mappings.WineMappingGenerator.EnsureAsync(provider, rootDir, gameBuild);
         if (usmapPath == null)
         {
             Console.WriteLine("No .usmap mapping available — skipping (some assets may not deserialize).\n");
@@ -228,6 +262,14 @@ public static class FileProviderFactory
         var state = LoadedMappings.GetOrCreateValue(provider);
         lock (state)
         {
+            // The generated mapping of this build may have been written while the path above was resolved:
+            // it wins over a downloaded one, so a late start-up load never replaces it.
+            if (!string.IsNullOrEmpty(gameBuild) && Mappings.WineMappingGenerator.OwnMappingPath(rootDir, gameBuild) is { } own
+                && File.Exists(own) && !string.Equals(Path.GetFullPath(usmapPath), Path.GetFullPath(own), StringComparison.Ordinal))
+            {
+                usmapPath = own;
+            }
+
             try
             {
                 var file = new FileInfo(usmapPath);

@@ -48,7 +48,10 @@ public sealed class VersionsController : ControllerBase
         var loaded = _historical.Loaded.ToDictionary(x => x.BuildVersion, StringComparer.OrdinalIgnoreCase);
         var liveBuild = _manifestService.GameBuild;
 
-        var builds = _store.GetBuilds().Select(build =>
+        // Builds whose data was deleted by the retention policy are left out: only what can be read is listed.
+        var builds = _store.GetBuilds()
+            .Where(build => build.HasManifest || string.Equals(build.BuildVersion, liveBuild, StringComparison.OrdinalIgnoreCase))
+            .Select(build =>
         {
             var isLive = string.Equals(build.BuildVersion, liveBuild, StringComparison.OrdinalIgnoreCase);
             loaded.TryGetValue(build.BuildVersion, out var mounted);
@@ -79,7 +82,6 @@ public sealed class VersionsController : ControllerBase
             retainedBuilds = _store.RetainedBuilds,
             maxLoadedHistorical = _historical.MaxLoaded,
             idleUnloadMinutes = _historical.IdleTimeout.TotalMinutes,
-            historyDirectory = _store.Directory_,
             builds
         });
     }

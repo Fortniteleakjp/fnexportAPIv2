@@ -12,6 +12,38 @@ namespace FortnitePorting.Services;
 /// </summary>
 public static class VersionedAssetReader
 {
+    /// <summary>Longest JSON export a line diff is attempted on; the largest real assets stay well below it.</summary>
+    private const int MaxDiffableChars = 100_000_000;
+
+    private sealed class TextTooLongException : Exception;
+
+    /// <summary>Stops an export as soon as it is too long, instead of after it has filled the memory.</summary>
+    private sealed class CappedWriter(int limit) : StringWriter(System.Globalization.CultureInfo.InvariantCulture)
+    {
+        private void Check(int more)
+        {
+            if (GetStringBuilder().Length + more > limit) throw new TextTooLongException();
+        }
+
+        public override void Write(char value)
+        {
+            Check(1);
+            base.Write(value);
+        }
+
+        public override void Write(char[] buffer, int index, int count)
+        {
+            Check(count);
+            base.Write(buffer, index, count);
+        }
+
+        public override void Write(string? value)
+        {
+            Check(value?.Length ?? 0);
+            base.Write(value);
+        }
+    }
+
     /// <summary>What a read produced. Exactly one of the payload fields is set.</summary>
     public sealed record ReadResult(
         bool Found,
@@ -93,7 +125,7 @@ public static class VersionedAssetReader
                     "The file exists in this build but could not be read; its archive may still be locked.");
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             return new ReadResult(true, resolved, "unreadable", null, null, null, file.Size, archive, ex.Message);
         }
@@ -114,7 +146,7 @@ public static class VersionedAssetReader
                 var exports = package.GetExports().ToList();
                 return new ReadResult(true, resolved, "package", null, null, exports, bytes.LongLength, archive, null);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 // Falling back to bytes is more useful than a 500: the caller can still hash or
                 // download it, and the reason the package would not deserialize is reported.
@@ -131,9 +163,23 @@ public static class VersionedAssetReader
 
     /// <summary>
     /// Renders a path as the text a line diff runs on: real text as-is, a package as its indented JSON
-    /// export. Returns null when neither is possible.
+    /// export. Returns null when neither is possible. Running out of memory says nothing about the file, so
+    /// it is retried once without the optional caches and then thrown, never reported as "not text".
     /// </summary>
     public static string? ReadAsDiffableText(IFileProvider provider, string path, out string kind, out string? error)
+    {
+        try
+        {
+            return RenderAsText(provider, path, out kind, out error);
+        }
+        catch (OutOfMemoryException)
+        {
+            MemoryGuard.Release();
+            return RenderAsText(provider, path, out kind, out error);
+        }
+    }
+
+    private static string? RenderAsText(IFileProvider provider, string path, out string kind, out string? error)
     {
         kind = "missing";
         error = null;
@@ -155,10 +201,21 @@ public static class VersionedAssetReader
             case "package":
                 try
                 {
-                    return JsonConvert.SerializeObject(result.Json, Formatting.Indented,
-                        new JsonSerializerSettings { ReferenceLoopHandling = ReferenceLoopHandling.Ignore });
+                    using var writer = new CappedWriter(MaxDiffableChars);
+                    using (var json = new JsonTextWriter(writer) { Formatting = Formatting.Indented, CloseOutput = false })
+                    {
+                        JsonSerializer.Create(new JsonSerializerSettings { ReferenceLoopHandling = ReferenceLoopHandling.Ignore })
+                            .Serialize(json, result.Json);
+                    }
+
+                    return writer.ToString();
                 }
-                catch (Exception ex)
+                catch (TextTooLongException)
+                {
+                    error = $"The package's JSON export is longer than {MaxDiffableChars / 1_000_000} million characters, too long for a line diff.";
+                    return null;
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     error = $"The package was loaded but could not be serialized: {ex.Message}";
                     return null;

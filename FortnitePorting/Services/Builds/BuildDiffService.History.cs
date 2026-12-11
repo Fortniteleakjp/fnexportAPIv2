@@ -212,7 +212,7 @@ public sealed partial class BuildDiffService
             // manifest for as long as the retention policy keeps it.
             _historical.Unload(previousBuild);
 
-            foreach (var pruned in _store.ApplyRetention())
+            foreach (var pruned in _store.ApplyRetention(currentBuild))
             {
                 _historical.Unload(pruned);
             }
@@ -235,14 +235,14 @@ public sealed partial class BuildDiffService
                 continue;
             }
 
-            var head = _store.LoadDiff(from, to);
-            if (head == null)
-            {
-                continue;
-            }
-
             try
             {
+                var head = _store.LoadDiff(from, to);
+                if (head == null)
+                {
+                    continue;
+                }
+
                 var composed = Compose(head, tail);
                 _store.SaveDiff(composed);
                 Console.WriteLine($"✓ Composed {composed.FromBuild} → {composed.ToBuild} " +

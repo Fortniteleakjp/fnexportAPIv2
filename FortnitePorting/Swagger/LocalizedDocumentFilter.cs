@@ -14,6 +14,7 @@ public sealed class LocalizedDocumentFilter : IDocumentFilter
         ["Items"] = ("アイテム接頭辞によるアセット一覧とプロパティ抽出。", "Item asset listing and property extraction by name prefix."),
         ["Cosmetics"] = ("PAK単位および全マウントPAK横断のコスメ抽出。", "Cosmetic extraction scoped to one PAK or across all mounted PAKs."),
         ["Search"] = ("ファイルパスとアセット・設定内容の検索。", "Search across file paths and asset/config contents."),
+        ["FullTextSearch"] = ("全ファイル内の文字列をビルドごとの事前インデックスで高速検索（バージョン指定・追加ファイルのみ対応）。", "Fast full-text search over every file from a per-build prebuilt index (build selection, added-files-only filter)."),
         ["Mappings"] = ("UEFNのDLLから.usmapを生成し、保存済みマッピングを配信。", "Generate .usmap mappings from installed UEFN DLLs and serve stored mappings."),
         ["Aes"] = ("ローカル実行環境でのAESキー抽出・適用。", "AES key extraction and application in the local process."),
         ["Local"] = ("このPCにインストール済みのFortniteの検出・マウント・解放。", "Detecting, mounting and freeing Fortnite installations already on this machine."),

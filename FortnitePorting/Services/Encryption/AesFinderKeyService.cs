@@ -38,6 +38,14 @@ public class AesFinderKeyService : BackgroundService
     private bool _warnedNoTool;
     private int _seenReloadGeneration;
 
+    // CPU guard: a failed attempt (no key found, download error) backs off 1, 2, 4 … 30 minutes instead of
+    // re-downloading and re-scanning the DLL every minute, and a DLL that was already scanned without a
+    // usable key is not scanned again until it changes.
+    private static readonly TimeSpan MaxBackoff = TimeSpan.FromMinutes(30);
+    private int _failureStreak;
+    private DateTime _nextAttemptUtc = DateTime.MinValue;
+    private string? _lastFailedDll;
+
     public AesFinderKeyService(IServiceProvider serviceProvider, ILogger<AesFinderKeyService> logger)
     {
         _serviceProvider = serviceProvider;
@@ -63,25 +71,46 @@ public class AesFinderKeyService : BackgroundService
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
         do
         {
+            if (DateTime.UtcNow < _nextAttemptUtc)
+            {
+                continue;
+            }
+
+            bool settled;
             try
             {
-                await TickAsync(stoppingToken);
+                settled = await TickAsync(stoppingToken);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) { settled = true; }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "AesFinder auto-mount cycle failed.");
+                settled = false;
+            }
+
+            if (settled)
+            {
+                _failureStreak = 0;
+                _nextAttemptUtc = DateTime.MinValue;
+            }
+            else
+            {
+                _failureStreak = Math.Min(_failureStreak + 1, 10);
+                var wait = TimeSpan.FromMinutes(Math.Min(MaxBackoff.TotalMinutes, Math.Pow(2, _failureStreak - 1)));
+                _nextAttemptUtc = DateTime.UtcNow + wait;
+                _logger.LogInformation("[AesFinder] Next attempt in {Minutes} minute(s).", wait.TotalMinutes);
             }
         }
         while (!stoppingToken.IsCancellationRequested && await timer.WaitForNextTickAsync(stoppingToken));
     }
 
-    private async Task TickAsync(CancellationToken ct)
+    /// <returns>True when nothing more is needed now (idle or key submitted); false when the attempt failed.</returns>
+    private async Task<bool> TickAsync(CancellationToken ct)
     {
         // Skip while the provider is being rebuilt for a new build (its archives are in flux).
         if (ProviderReloadGate.Instance.IsReloading)
         {
-            return;
+            return true;
         }
 
         // After a rebuild every key has to be submitted again, so forget which key was submitted last -
@@ -92,19 +121,20 @@ public class AesFinderKeyService : BackgroundService
         {
             _seenReloadGeneration = generation;
             _lastKeySubmitted = null;
+            _lastFailedDll = null;
         }
 
         using var scope = _serviceProvider.CreateScope();
         if (scope.ServiceProvider.GetRequiredService<IFileProvider>() is not AbstractVfsFileProvider provider)
         {
-            return;
+            return true;
         }
 
         // Only act when the main key is still required. This is the guard that keeps us idle (no download)
         // whenever the key has already been supplied (by the external AES API at startup or otherwise).
         if (!provider.RequiredKeys.Contains(ZeroGuid))
         {
-            return;
+            return true;
         }
 
         // The external tool is optional — the built-in scanner covers the same instruction patterns — but when
@@ -120,6 +150,15 @@ public class AesFinderKeyService : BackgroundService
 
         var dl = await UefnAesExtractor.DownloadAsync(
             _rootDir, Http, CommonDll, msg => _logger.LogInformation("[AesFinder] {Message}", msg), false, ct);
+
+        var dllInfo = new FileInfo(dl.LocalPath);
+        var dllStamp = $"{dl.LocalPath}|{dllInfo.Length}|{dllInfo.LastWriteTimeUtc.Ticks}";
+        if (dllStamp == _lastFailedDll)
+        {
+            _logger.LogInformation("[AesFinder] {File} is unchanged since the last scan found no usable key; skipping the scan.",
+                Path.GetFileName(dl.LocalPath));
+            return false;
+        }
 
         ExternalAesFinder.Result? result = null;
         if (toolPath != null)
@@ -143,7 +182,8 @@ public class AesFinderKeyService : BackgroundService
         if (candidates.Count == 0)
         {
             _logger.LogWarning("[AesFinder] No key candidates found in {File}.", Path.GetFileName(dl.LocalPath));
-            return;
+            _lastFailedDll = dllStamp;
+            return false;
         }
 
         // Settle it against the archives themselves: only a key that decrypts one of them is the real key.
@@ -152,7 +192,8 @@ public class AesFinderKeyService : BackgroundService
         {
             _logger.LogWarning("[AesFinder] {Reason} Extracted {Count} candidate(s) from {File}.",
                 pick.Reason, candidates.Count, Path.GetFileName(dl.LocalPath));
-            return;
+            _lastFailedDll = dllStamp;
+            return false;
         }
 
         if (!pick.Validated)
@@ -169,7 +210,8 @@ public class AesFinderKeyService : BackgroundService
         // Avoid resubmitting the identical key every cycle if it didn't clear the requirement.
         if (string.Equals(pick.Key, _lastKeySubmitted, StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            _lastFailedDll = dllStamp;
+            return false;
         }
 
         var mounted = provider.SubmitKey(ZeroGuid, new FAesKey(pick.Key));
@@ -177,5 +219,6 @@ public class AesFinderKeyService : BackgroundService
         _logger.LogInformation(
             "[AesFinder] Submitted {Verified} main key ({Build}); mounted {Mounted} VFS file(s). Total files: {Total}",
             pick.Validated ? "verified" : "unverified", result?.FullVersion ?? dl.Build, mounted, provider.Files.Count);
+        return true;
     }
 }

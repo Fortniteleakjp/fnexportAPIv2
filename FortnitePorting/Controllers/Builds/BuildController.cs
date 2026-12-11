@@ -43,7 +43,9 @@ public sealed class BuildController : ControllerBase
             mountedVfs = _provider is AbstractVfsFileProvider vfs ? vfs.MountedVfs.Count : 0,
             unmountedVfs = _provider is AbstractVfsFileProvider vfs2 ? vfs2.UnloadedVfs.Count : 0,
             keysStillRequired = _provider is AbstractVfsFileProvider vfs3 ? vfs3.RequiredKeys.Count : 0,
-            files = _provider.Files.Count
+            files = _provider.Files.Count,
+            uefnBuild = VfsLoader.UefnBuildOf(_provider),
+            uefnVersion = UefnAesExtractor.VersionOf(VfsLoader.UefnBuildOf(_provider))
         });
     }
 

@@ -18,7 +18,7 @@ namespace FortnitePorting
 {
     public partial class ManifestService
     {
-        private const string DefaultBuildApiUrl = "https://fljpapi.jp/api/v2/build/Windows";
+        private const string DefaultBuildApiUrl = "https://fljpapi.jp/api/v3/build?platform=Windows";
 
         /// <summary>
         /// Where "which build is live?" is asked. Overridable with <c>BUILD_API_URL</c> so an instance
@@ -32,7 +32,8 @@ namespace FortnitePorting
         /// <summary>Epic CDN root the manifests address their chunks against.</summary>
         public const string ChunkBaseUrl = "http://download.epicgames.com/Builds/Fortnite/CloudDir/";
 
-        private const int PollingIntervalSeconds = 30;
+        private static readonly int PollingIntervalSeconds =
+            int.TryParse(Environment.GetEnvironmentVariable("BUILD_POLL_SECONDS"), out var s) && s >= 5 ? s : 15;
         private const int MaxRetryAttempts = 5;
         private const int RetryDelaySeconds = 5;
         
@@ -319,6 +320,19 @@ namespace FortnitePorting
             }
 
             var target = _currentBuildVersion;
+
+            // Under a service manager the new build is loaded by a fresh process instead: a restart serves it
+            // sooner than an in-place rebuild (about 25 s against 50 s) and leaves nothing of the old build in
+            // memory (an in-place rebuild kept ~2 GB). Start-up then deletes the builds older than the new one.
+            // BUILD_SWITCH=reload keeps the in-place rebuild.
+            if (!string.Equals(Environment.GetEnvironmentVariable("BUILD_SWITCH"), "reload", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("INVOCATION_ID")))
+            {
+                Console.WriteLine($"New build {target}: restarting to load it in a fresh process.");
+                Console.Out.Flush();
+                Environment.Exit(0);
+            }
+
             try
             {
                 // The new build ships its own .usmap; force a fresh fetch and apply it inside the reload

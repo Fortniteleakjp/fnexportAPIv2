@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using System.Reflection;
+using System.Net.Http;
 using CUE4Parse.FileProvider;
 using CUE4Parse.FileProvider.Vfs;
 using CUE4Parse.UE4.IO;
@@ -33,11 +34,153 @@ public static class VfsLoader
         Console.WriteLine($"\nLoading all {allVfsFiles.Count} VFS files");
 
         Console.WriteLine($"Total manifest.Files: {manifest.Files.Count}\n");
+        // On-demand content (IoStore on-demand): textures, localization and other assets that the game streams
+        // from Epic's CDN instead of installing. Without this, e.g. new cosmetics' icons and their Japanese names
+        // are missing although FModel shows them.
+        ConfigureOnDemand(provider);
+
         // Load the VFS
         LoadVfsFiles(provider, manifest, vfsFiles);
         // Show final statistics
         ShowFinalStatistics(provider);
     }
+    private static readonly HttpClient UefnHttp = new() { Timeout = TimeSpan.FromMinutes(10) };
+
+    // The UEFN build mounted into each provider. Per provider, not one static value: archived builds
+    // (HistoricalBuildService) are mounted through this loader too, and must not relabel the live provider.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IFileProvider, string> UefnBuilds = new();
+
+    /// <summary>The UEFN build whose containers are mounted in <paramref name="provider"/>
+    /// (e.g. "++Fortnite+Release-43.12-CL-...-Windows"), or null when none is.</summary>
+    public static string? UefnBuildOf(IFileProvider provider)
+        => UefnBuilds.TryGetValue(provider, out var build) ? build : null;
+
+    /// <summary>
+    /// Registers the UEFN build's containers into the live provider so Unreal Editor for Fortnite content
+    /// (VKTemplates, editor-only assets) is browsable and lands in the backup, matching what FModel sees with
+    /// UEFN installed. UEFN ships as a separate build whose containers do not clash with the game's by name,
+    /// so this is purely additive. Any failure is logged and ignored: UEFN must never break the game load.
+    /// Disable with INCLUDE_UEFN=0.
+    /// </summary>
+    private static void RegisterUefnVfs(DefaultFileProvider provider, string gameBuild)
+    {
+        UefnBuilds.Remove(provider);
+        if (string.Equals(Environment.GetEnvironmentVariable("INCLUDE_UEFN"), "0", StringComparison.Ordinal))
+            return;
+        try
+        {
+            Console.WriteLine("\n=== Adding UEFN (Fortnite_Studio) containers ===");
+            var fetched = UefnAesExtractor
+                .GetMountableManifestAsync(AppPaths.ProjectRoot, UefnHttp, gameBuild, Console.WriteLine)
+                .GetAwaiter().GetResult();
+            if (fetched is not { } uefn)
+            {
+                Console.WriteLine("  No UEFN manifest available; skipping.");
+                return;
+            }
+
+            var vfsRegex = new Regex(@"FortniteGame[/\\](Content|Plugins)[/\\].*\.(utoc|pak)$",
+                RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            // Only containers the provider does not already have (defensive; UEFN's names do not overlap the game's).
+            var existing = provider.UnloadedVfs.Concat(provider.MountedVfs)
+                .Select(v => Path.GetFileName(v.Path)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var containers = uefn.Manifest.Files
+                .Where(f => vfsRegex.IsMatch(f.FileName) && !existing.Contains(Path.GetFileName(f.FileName)))
+                .OrderBy(f => f.FileName)
+                .ToList();
+            Console.WriteLine($"  UEFN build {uefn.Build}: registering {containers.Count} container(s)");
+
+            int ok = 0;
+            foreach (var fileManifest in containers)
+            {
+                try
+                {
+                    if (fileManifest.FileSize == 0) continue;
+                    if (fileManifest.FileName.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase)
+                        && uefn.Manifest.FindFile(fileManifest.FileName[..^5] + ".ucas") == null)
+                    {
+                        Console.WriteLine($"  ✗ {Path.GetFileName(fileManifest.FileName)}: no ucas");
+                        continue;
+                    }
+                    provider.RegisterVfs(fileManifest.FileName, [fileManifest.GetStream()],
+                        new Func<string, FArchive>(it =>
+                        {
+                            var file = uefn.Manifest.FindFile(it)
+                                       ?? throw new FileNotFoundException($"File not found: {it}");
+                            return new FRandomAccessStreamArchive(it, file.GetStream(), provider.Versions);
+                        }));
+                    ok++;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"  ✗ {Path.GetFileName(fileManifest.FileName)}: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            LoadOnDemandTocs(provider, uefn.Manifest);
+            if (ok > 0) UefnBuilds.AddOrUpdate(provider, uefn.Build);
+            Console.WriteLine($"✓ UEFN containers registered: {ok}/{containers.Count}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"✗ UEFN containers skipped: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Lets the provider stream on-demand containers, as FModel does: chunks come from Epic's CDN
+    /// (ONDEMAND_HOST, default https://egdownload.fastly-edge.com/) and are cached on disk.
+    /// </summary>
+    private static void ConfigureOnDemand(DefaultFileProvider provider)
+    {
+        if (string.Equals(Environment.GetEnvironmentVariable("ONDEMAND_DISABLED"), "1", StringComparison.Ordinal))
+            return;
+        var host = Environment.GetEnvironmentVariable("ONDEMAND_HOST");
+        var cache = new DirectoryInfo(Path.Combine(AppPaths.ProjectRoot, "ondemand_cache"));
+        cache.Create();
+        provider.OnDemandOptions = new IoStoreOnDemandOptions
+        {
+            ChunkHostUri = new Uri(string.IsNullOrWhiteSpace(host) ? "https://egdownload.fastly-edge.com/" : host, UriKind.Absolute),
+            ChunkCacheDirectory = cache,
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+    }
+
+    /// <summary>
+    /// Reads every .uondemandtoc of the manifest and registers its on-demand containers.
+    /// </summary>
+    private static void LoadOnDemandTocs(DefaultFileProvider provider, FBuildPatchAppManifest manifest)
+    {
+        if (provider.OnDemandOptions is null)
+            return;
+        var tocs = manifest.Files
+            .Where(x => x.FileName.EndsWith(".uondemandtoc", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        int ok = 0, failed = 0;
+        foreach (var fileManifest in tocs)
+        {
+            try
+            {
+                byte[] data;
+                using (var stream = fileManifest.GetStream())
+                using (var buffer = new MemoryStream())
+                {
+                    stream.CopyTo(buffer);
+                    data = buffer.ToArray();
+                }
+                var chunkToc = new IoChunkToc(new FByteArchive(fileManifest.FileName, data, provider.Versions));
+                provider.RegisterVfs(chunkToc);
+                ok++;
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                Console.WriteLine($"  ✗ on-demand TOC {Path.GetFileName(fileManifest.FileName)}: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+        Console.WriteLine($"On-demand TOCs: {ok} registered, {failed} failed (of {tocs.Count})");
+    }
+
     /// <summary>
     /// Loads the VFS files
     /// </summary>
@@ -126,12 +269,30 @@ public static class VfsLoader
             // Register the .ini files before mounting
             LoadIniFiles(provider, manifest);
 
+            // Register the on-demand TOCs (.uondemandtoc) so their containers mount with the rest
+            LoadOnDemandTocs(provider, manifest);
+
+            // Add UEFN's editor-only containers (VKTemplates etc.), so they mount and get keys in the same
+            // pass as the game. They are a strict superset by name (no overlap with the game's containers).
+            RegisterUefnVfs(provider, manifest.Meta.BuildVersion);
+
             // Retrieve and apply encryption keys before mounting
-            EncryptionKeyLoader.LoadEncryptionKeysAsync(provider, "").GetAwaiter().GetResult();
+            EncryptionKeyLoader.LoadEncryptionKeysAsync(provider, "", manifest.Meta.BuildVersion).GetAwaiter().GetResult();
 
             Console.WriteLine("\nAll VFS registration complete. Starting mount...");
             provider.Mount();
             Console.WriteLine("✓ All VFS mounting completed.");
+
+            // Reads DefaultGame/DefaultEngine.ini. Without it the engine console variables such as
+            // r.SkeletalMesh.KeepMobileMinLODSettingOnDesktop stay unset and every skeletal mesh of this
+            // build deserializes with zero LODs (a 4-byte field after bCooked is skipped).
+            try
+            {
+                provider.PostMount();
+                var keepMinLod = provider.Versions["SkeletalMesh.KeepMobileMinLODSettingOnDesktop"];
+                Console.WriteLine($"✓ Ini configs applied (KeepMobileMinLODSettingOnDesktop={keepMinLod})");
+            }
+            catch (Exception pm) { Console.WriteLine($"✗ Reading the ini configs failed: {pm.Message}"); }
         }
         catch (Exception ex)
         {

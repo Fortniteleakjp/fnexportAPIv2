@@ -36,12 +36,21 @@ public sealed class ArchiveDynamicKey
     public string Keychain { get; init; } = string.Empty;
     public int FileCount { get; init; }
     public ArchiveSize Size { get; init; } = new();
+    /// <summary>False while the key is known (keychain) but the archive is not mounted yet: its files cannot be read.</summary>
+    public bool Mounted { get; init; } = true;
 }
 
 public sealed class ArchiveUnloadedArchive
 {
     public string Name { get; init; } = string.Empty;
     public string Guid { get; init; } = string.Empty;
+
+    /// <summary>
+    /// Files in the archive. Its file list is encrypted, so for an IoStore container this is counted
+    /// from the unencrypted table of contents; null when it cannot be known without the key (a .pak
+    /// with an encrypted index).
+    /// </summary>
+    public int? FileCount { get; init; }
     public ArchiveSize Size { get; init; } = new();
 }
 

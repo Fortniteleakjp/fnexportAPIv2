@@ -69,6 +69,9 @@ public class UScriptSet
 
         var type = readType == ReadType.RAW ? ReadType.RAW : ReadType.ARRAY;
         var num = Ar.Read<int>();
+        if (num < 0 || num > Ar.RemainingBytes)
+            throw new ParserException(Ar, $"SetProperty element count {num} does not fit in the remaining {Ar.RemainingBytes} bytes");
+
         Properties = new List<FPropertyTagType>(num);
         for (var i = 0; i < num; i++)
         {

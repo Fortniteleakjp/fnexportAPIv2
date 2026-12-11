@@ -87,6 +87,7 @@ public abstract class AbstractUePackage : UObject, IPackage
         try
         {
             if (serialSize == 0) return; // Empty Export
+            Ar.ExportEnd = validPos;
             obj.Deserialize(Ar, validPos);
 #if DEBUG
             var remaining = validPos - Ar.Position;

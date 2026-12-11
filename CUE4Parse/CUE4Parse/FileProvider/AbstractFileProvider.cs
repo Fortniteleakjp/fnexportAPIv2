@@ -440,10 +440,7 @@ namespace CUE4Parse.FileProvider
             return VirtualPaths.Count;
         }
 
-        /// <summary>
-        /// A single unreadable plugin descriptor must not cost us every other virtual path,
-        /// let alone abort the whole load.
-        /// </summary>
+        // fnexport: one unreadable plugin descriptor must not cost every other virtual path.
         private static T? TryDeserializePluginJson<T>(string json, string filePath) where T : class
         {
             try

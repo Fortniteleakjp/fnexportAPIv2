@@ -67,6 +67,9 @@ public static class AppStartup
         services.AddSingleton(result.BuildDiffs);
         services.AddSingleton(result.DiffJobs);
         services.AddSingleton(sp => new LocalBuildService(sp.GetRequiredService<IFileProvider>()));
+        // Full-text index over the strings inside every file, built in the background for each mounted build.
+        services.AddSingleton<ContentIndexService>();
+        services.AddHostedService(sp => sp.GetRequiredService<ContentIndexService>());
         return services;
     }
 
@@ -79,6 +82,8 @@ public static class AppStartup
         CacheRegistry.Register("search bytes/exports", SearchController.ClearCaches);
         CacheRegistry.Register("export localization", ExportController.ClearCaches);
         CacheRegistry.Register("localization tables", LocalizationService.ClearCache);
+        MemoryGuard.Register("search bytes/exports", () => SearchController.CachedBytes, SearchController.ClearCaches);
+        MemoryGuard.Start();
         return app;
     }
 }

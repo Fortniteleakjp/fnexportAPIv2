@@ -19,18 +19,41 @@ public static class LocalizationService
         new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Bounds the parallel .locres reads. On a CDN-streamed build every read blocks a thread-pool thread
-    /// on a chunk download whose completion itself needs a thread-pool thread; an unbounded loop keeps
-    /// claiming every thread the pool injects, so the downloads never complete and the whole server
-    /// (every endpoint, including /api/v1/aes/keys) stops answering.
-    /// </summary>
-    internal static readonly ParallelOptions CdnReadOptions = new() { MaxDegreeOfParallelism = 6 };
-
-    /// <summary>
     /// Drops the cached localization tables. Called when the provider is rebuilt for a new build, since
     /// the .locres files themselves are replaced by the update.
     /// </summary>
-    public static void ClearCache() => Cache.Clear();
+    public static void ClearCache()
+    {
+        Cache.Clear();
+        LoadLocks.Clear();
+    }
+
+    // One load per table at a time. Loading a language parses hundreds of .locres files; without this,
+    // requests that arrive while a table is still loading (or a client retrying after a timeout) each
+    // start their own full load, multiplying the work and the memory.
+    private static readonly ConcurrentDictionary<string, object> LoadLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    // Flattened copies of the tables for full scans (reverse lookups); built once per table.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, Entry[]> Flattened = new();
+
+    /// <summary>One localized string with the namespace and key it belongs to.</summary>
+    public readonly record struct Entry(string Namespace, string Key, string Value);
+
+    /// <summary>
+    /// Returns every entry of a table loaded by <see cref="Load"/> as an array, built once per table, so
+    /// that scans run over contiguous memory and can be split across cores.
+    /// </summary>
+    public static Entry[] Entries(ConcurrentDictionary<string, ConcurrentDictionary<string, string>> table) =>
+        Flattened.GetValue(table, static t =>
+        {
+            var source = (ConcurrentDictionary<string, ConcurrentDictionary<string, string>>)t;
+            var list = new List<Entry>();
+            foreach (var ns in source)
+            {
+                foreach (var pair in ns.Value) list.Add(new Entry(ns.Key, pair.Key, pair.Value));
+            }
+            return list.ToArray();
+        });
 
     /// <summary>
     /// Loads (and caches) the merged localization table for a language. When <paramref name="chunkNo"/>
@@ -48,6 +71,27 @@ public static class LocalizationService
             ? $"{scope}{lang}::mount={mountSnapshot}"
             : $"{scope}{lang}::chunk{chunkNo}::mount={mountSnapshot}";
         if (Cache.TryGetValue(cacheKey, out var cached))
+        {
+            return cached;
+        }
+
+        lock (LoadLocks.GetOrAdd(cacheKey, _ => new object()))
+        {
+            // Another request may have finished the same table while this one waited.
+            if (Cache.TryGetValue(cacheKey, out cached))
+            {
+                return cached;
+            }
+
+            return LoadUncached(provider, lang, chunkNo, scope, mountSnapshot, cacheKey);
+        }
+    }
+
+    private static ConcurrentDictionary<string, ConcurrentDictionary<string, string>> LoadUncached(
+        IFileProvider provider, string lang, string? chunkNo, string scope, string mountSnapshot, string cacheKey)
+    {
+        ConcurrentDictionary<string, ConcurrentDictionary<string, string>>? cached;
+        if (Cache.TryGetValue(cacheKey, out cached))
         {
             return cached;
         }
@@ -79,7 +123,9 @@ public static class LocalizationService
                 .Select(index.PathAt)
                 .Where(k => IsLocresLangMatch(k.Replace('\\', '/'), lang))
                 .ToList();
-            cacheKey = $"{lang}::mount={mountSnapshot}";
+            // Same key as a language-only load, including the build scope (it used to be left out, so an
+            // older build's fallback could be served the live build's table).
+            cacheKey = $"{scope}{lang}::mount={mountSnapshot}";
             if (Cache.TryGetValue(cacheKey, out cached))
             {
                 return cached;
@@ -92,7 +138,7 @@ public static class LocalizationService
             return result;
         }
 
-        Parallel.ForEach(locresFiles, CdnReadOptions, path =>
+        Parallel.ForEach(locresFiles, path =>
         {
             if (provider.TryCreateReader(path, out var reader))
             {

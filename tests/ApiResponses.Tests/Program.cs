@@ -62,6 +62,7 @@ builder.Services.AddSingleton(cache as IMemoryCache);
 builder.Services.AddSingleton(history);
 builder.Services.AddSingleton(historical);
 builder.Services.AddSingleton(diffs);
+builder.Services.AddSingleton<DiffJobService>();
 builder.Services.AddApiEndpoints();
 builder.Services.AddControllers().AddApplicationPart(typeof(ItemsController).Assembly);
 await using var app = builder.Build();
@@ -69,6 +70,14 @@ app.UseApiEndpoints();
 app.MapGet("/test/binary", () => Results.Bytes([0, 1, 2, 3], "application/octet-stream"));
 await app.StartAsync();
 using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+if (args.Contains("--changelists"))
+{
+    await VerifyChangelists();
+    await VerifyFileChanges();
+    Console.WriteLine($"Verified {checks} changelist checks.");
+    await app.StopAsync();
+    return;
+}
 var descriptors = app.Services.GetRequiredService<IActionDescriptorCollectionProvider>().ActionDescriptors.Items.OfType<ControllerActionDescriptor>();
 var routes = descriptors.Select(d => new
 {
@@ -125,6 +134,8 @@ var payload = new JArray(Enumerable.Range(0, 25000).Select(i => new JObject { ["
 metrics["jsonSerialize"] = Measure(() => JsonResponse.Serialize(payload), 10);
 await VerifyInfrastructure();
 await VerifyConsolidatedEndpoints();
+await VerifyChangelists();
+await VerifyFileChanges();
 var result = new { routes, catalog, signatures, metrics };
 if (output != null) await File.WriteAllTextAsync(output, JsonConvert.SerializeObject(result, Formatting.Indented));
 Console.WriteLine(JsonConvert.SerializeObject(metrics, Formatting.Indented));
@@ -358,6 +369,198 @@ async Task VerifyConsolidatedEndpoints()
         using var result = await client.GetAsync(url);
         Check((int)result.StatusCode == 404, "removed URL: " + url);
     }
+}
+
+async Task VerifyFileChanges()
+{
+    // An asset export of 140,000 lines whose edits are spread over the whole file, as a Niagara system has.
+    const string path = "FortniteGame/Config/Large.ini";
+    const string oldBuild = "++Fortnite+Release-81.00-CL-81000000-Windows", newBuild = "++Fortnite+Release-82.00-CL-82000000-Windows";
+    var oldLines = Enumerable.Range(0, 140000).Select(i => i % 3 == 0 ? "{" : $"Key{i}={i}").ToList();
+    var newLines = new List<string>();
+    for (var i = 0; i < oldLines.Count; i++)
+    {
+        if (i % 100 == 50) newLines.Add($"Inserted{i}=1");
+        newLines.Add(i % 100 == 1 ? $"Changed{i}=1" : oldLines[i]);
+    }
+    var mountedBuilds = (Dictionary<string, LoadedHistoricalBuild>)typeof(HistoricalBuildService)
+        .GetField("_loaded", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(historical)!;
+    foreach (var (name, lines) in new[] { (oldBuild, oldLines), (newBuild, newLines) })
+    {
+        var mountedProvider = new DefaultFileProvider(root, SearchOption.TopDirectoryOnly, pathComparer: StringComparer.OrdinalIgnoreCase);
+        mountedProvider.Files.AddFiles(new Dictionary<string, GameFile>(StringComparer.OrdinalIgnoreCase)
+            { [path] = new MemoryFile(path, Encoding.UTF8.GetBytes(string.Join("\n", lines))) });
+        history.Archive(name, "test", [1]);
+        lock (mountedBuilds)
+            mountedBuilds[name] = new LoadedHistoricalBuild { BuildVersion = name, Provider = mountedProvider, Manifest = null!, LoadedUtc = DateTime.UtcNow, LoadSeconds = 0 };
+    }
+
+    var watch = Stopwatch.StartNew();
+    var diff = JObject.Parse(await client.GetStringAsync($"/api/v1/changes/file?from=81.00&to=82.00&path={path}"));
+    Console.WriteLine($"     changes/file for 140,000 lines: {watch.ElapsedMilliseconds} ms");
+    var changed = oldLines.Where((line, i) => i % 100 == 1).Count();
+    Check(diff["truncated"]!.Value<bool>() == false && diff["removedLines"]!.Value<int>() == changed &&
+          diff["addedLines"]!.Value<int>() == changed + 1400 && diff["hunks"]!.Count() > 1000, "large file diff lists only the changed lines");
+    Check(watch.Elapsed < TimeSpan.FromSeconds(10), "large file diff is quick");
+
+    // Random small texts: the hunks must turn the old text into the new one.
+    var random = new Random(1);
+    for (var round = 0; round < 2000; round++)
+    {
+        string[] Text() => Enumerable.Range(0, random.Next(30)).Select(_ => "line" + random.Next(6)).ToArray();
+        string[] before = Text(), after = Text();
+        var rebuilt = new List<string>();
+        var at = 0;
+        foreach (var hunk in TextDiff.Compute(before, after, random.Next(4)).Hunks)
+        {
+            while (at < hunk.OldStart - 1) rebuilt.Add(before[at++]);
+            foreach (var line in hunk.Lines)
+            {
+                if (line[0] != '+' && before[at++] != line[1..]) throw new Exception($"hunk context, round {round}");
+                if (line[0] != '-') rebuilt.Add(line[1..]);
+            }
+        }
+        rebuilt.AddRange(before[at..]);
+        if (!rebuilt.SequenceEqual(after)) throw new Exception($"hunks do not rebuild the text, round {round}");
+    }
+    Check(true, "hunks rebuild the new text");
+
+    // An array count read from misaligned data must be checked against its own export, not the whole file.
+    var misread = new byte[4096];
+    BitConverter.GetBytes(900).CopyTo(misread, 0);
+    UScriptArray ReadFloats(long exportEnd)
+    {
+        var archive = new CUE4Parse.UE4.Assets.Readers.FAssetArchive(new FByteArchive("test", misread), null);
+        typeof(CUE4Parse.UE4.Assets.Readers.FAssetArchive).GetField("ExportEnd", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(archive, exportEnd);
+        return new UScriptArray(archive, new FPropertyTagData { InnerType = "FloatProperty" }, CUE4Parse.UE4.Assets.Objects.Properties.ReadType.NORMAL, 0);
+    }
+    var rejected = false;
+    try { ReadFloats(200); } catch (CUE4Parse.UE4.Exceptions.ParserException) { rejected = true; }
+    Check(rejected && ReadFloats(4096).Properties.Count == 900, "array counts are bounded by their export");
+
+    var released = 0;
+    MemoryGuard.Register("test", () => 128L << 20, () => released++);
+    Check(!MemoryGuard.MakeRoom(0) && released == 0 && MemoryGuard.MakeRoom(long.MaxValue / 1000) && released == 1, "optional caches are dropped only when memory is short");
+}
+
+async Task VerifyChangelists()
+{
+    const string oldBuild = "++Fortnite+Release-91.00-CL-91000000-Windows", newBuild = "++Fortnite+Release-92.00-CL-92000000-Windows";
+    string Url(int page, string extra = "") => $"/api/v1/changes/list?from=91.00&to=92.00&page={page}&pageSize=10000{extra}";
+    string RecordPath() => Directory.GetFiles(Path.Combine(root, "build_history", "diffs"), "*.json").Single();
+
+    // Two mounted builds of which the newer one has 200,000 extra files, like a real season update.
+    var oldFiles = new CountingFiles(Enumerable.Range(0, 1000));
+    var newFiles = new CountingFiles(Enumerable.Range(0, 201000));
+    var mountedBuilds = (Dictionary<string, LoadedHistoricalBuild>)typeof(HistoricalBuildService)
+        .GetField("_loaded", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(historical)!;
+    foreach (var (name, listing) in new[] { (oldBuild, oldFiles), (newBuild, newFiles) })
+    {
+        var mountedProvider = new DefaultFileProvider(root, SearchOption.TopDirectoryOnly, pathComparer: StringComparer.OrdinalIgnoreCase);
+        mountedProvider.Files.AddFiles(listing);
+        history.Archive(name, "test", [1]);
+        lock (mountedBuilds)
+            mountedBuilds[name] = new LoadedHistoricalBuild { BuildVersion = name, Provider = mountedProvider, Manifest = null!, LoadedUtc = DateTime.UtcNow, LoadSeconds = 0 };
+    }
+    oldFiles.Walks = newFiles.Walks = 0;
+
+    // A comparison that fails is answered with 503, and not repeated for the pages that follow.
+    newFiles.Fail = true;
+    for (var page = 1; page <= 5; page++)
+    {
+        using var failed = await client.GetAsync(Url(page));
+        if ((int)failed.StatusCode != 503 || failed.Headers.RetryAfter?.Delta is not { TotalSeconds: > 0 and <= 120 }) throw new Exception($"failing page {page}: {(int)failed.StatusCode}");
+    }
+    Check(newFiles.Walks == 1, "failed comparison is not repeated for every page");
+    newFiles.Fail = false;
+    using (var still = await client.GetAsync(Url(1)))
+        Check((int)still.StatusCode == 503 && newFiles.Walks == 1, "failure is remembered until Retry-After");
+    var failures = (Dictionary<string, (DateTime, string)>)typeof(BuildDiffService)
+        .GetField("_changelistFailures", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(diffs)!;
+    foreach (var key in failures.Keys.ToList()) failures[key] = (DateTime.UtcNow.AddSeconds(-1), "");
+
+    // Once the delay has passed it is compared once, even by concurrent pages, and recorded.
+    oldFiles.Walks = newFiles.Walks = 0;
+    var pages = await Task.WhenAll(Enumerable.Range(1, 20).Select(async page => JObject.Parse(await client.GetStringAsync(Url(page)))));
+    Check(newFiles.Walks == 1 && oldFiles.Walks == 1, "concurrent pages share one comparison");
+    Check(pages.All(p => p["totalPages"]!.Value<int>() == 20 && p["matched"]!.Value<int>() == 200000) &&
+          pages.SelectMany(p => p["changes"]!).Select(c => c["path"]!.Value<string>()).Distinct().Count() == 200000, "pages cover the whole changelist");
+    var recordedText = await File.ReadAllTextAsync(RecordPath());
+    var reread = history.LoadDiff(oldBuild, newBuild)!;
+    Check(JsonConvert.SerializeObject(reread, Formatting.Indented) == recordedText, "streamed record keeps the file format");
+
+    // Served from the record: one load for all pages.
+    void Forget() => typeof(BuildDiffService).GetField("_recordedChangelist", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(diffs, null);
+    var service = diffs;
+    Forget();
+    var start = GC.GetTotalAllocatedBytes(true);
+    var first = service.GetRecordedChangelist(oldBuild, newBuild);
+    Console.WriteLine($"changelistFirstPageAllocatedBytes: {GC.GetTotalAllocatedBytes(true) - start:N0}");
+    start = GC.GetTotalAllocatedBytes(true);
+    for (var page = 2; page <= 20; page++)
+        if (!ReferenceEquals(first, service.GetRecordedChangelist(oldBuild, newBuild))) throw new Exception("record loaded again");
+    Console.WriteLine($"changelistOther19PagesAllocatedBytes: {GC.GetTotalAllocatedBytes(true) - start:N0}");
+    Console.WriteLine($"changelistRecordBytes: {new FileInfo(RecordPath()).Length:N0}");
+    Check(true, "record is loaded once for all pages");
+
+    // A record that is there but cannot be read must not set off a comparison (the production failure).
+    Forget();
+    oldFiles.Walks = newFiles.Walks = 0;
+    using (new FileStream(RecordPath(), FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        foreach (var page in new[] { 1, 2, 3 })
+        {
+            using var unreadable = await client.GetAsync(Url(page));
+            if ((int)unreadable.StatusCode != 503 || (await unreadable.Content.ReadAsStringAsync()).Contains("build_history"))
+                throw new Exception("unreadable record: " + (int)unreadable.StatusCode);
+        }
+    }
+    Check(newFiles.Walks == 0, "unreadable record does not trigger a comparison");
+    failures.Clear();
+
+    // Deleting the record invalidates the kept copy; a corrupt record is repaired by one comparison.
+    await client.GetStringAsync(Url(1));
+    history.DeleteDiff(oldBuild, newBuild);
+    await client.GetStringAsync(Url(1));
+    Check(newFiles.Walks == 1 && File.Exists(RecordPath()), "deleted record is compared and recorded again");
+    await File.WriteAllTextAsync(RecordPath(), recordedText[..(recordedText.Length / 2)]);
+    Forget();
+    foreach (var page in new[] { 1, 2 }) await client.GetStringAsync(Url(page));
+    Check(newFiles.Walks == 2 && history.LoadDiff(oldBuild, newBuild)!.Entries.Count == 200000, "corrupt record is repaired once");
+
+    // A forced comparison is shared by its pages too, and never recorded.
+    history.DeleteDiff(oldBuild, newBuild);
+    newFiles.Walks = 0;
+    foreach (var page in new[] { 1, 2, 3 })
+    {
+        using var forced = await client.GetAsync(Url(page, "&force=true"));
+        if (!forced.IsSuccessStatusCode || !forced.Headers.Contains("X-Changes-Forced")) throw new Exception("forced comparison");
+    }
+    Check(newFiles.Walks == 1 && !history.HasDiff(oldBuild, newBuild), "forced comparison runs once and is not recorded");
+    lock (mountedBuilds) mountedBuilds.Clear();
+}
+
+/// <summary>A file listing that counts how often it is walked and can run out of memory doing so.</summary>
+sealed class CountingFiles(IEnumerable<int> numbers) : IReadOnlyDictionary<string, GameFile>
+{
+    private readonly Dictionary<string, GameFile> _files = numbers
+        .Select(i => new MemoryFile($"FortniteGame/Plugins/GameFeatures/Group{i % 100:D3}/Content/Items/Definitions/WID_Item{i:D7}.uasset", [1, 2, 3]))
+        .ToDictionary(f => f.Path, f => (GameFile)f, StringComparer.OrdinalIgnoreCase);
+    public int Walks;
+    public bool Fail;
+    public IEnumerator<KeyValuePair<string, GameFile>> GetEnumerator()
+    {
+        Interlocked.Increment(ref Walks);
+        if (Fail) throw new OutOfMemoryException();
+        return _files.GetEnumerator();
+    }
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    public int Count => _files.Count;
+    public bool ContainsKey(string key) => _files.ContainsKey(key);
+    public bool TryGetValue(string key, out GameFile value) => _files.TryGetValue(key, out value!);
+    public GameFile this[string key] => _files[key];
+    public IEnumerable<string> Keys => _files.Keys;
+    public IEnumerable<GameFile> Values => _files.Values;
 }
 
 sealed class MemoryFile(string path, byte[] data) : GameFile(path, data.Length)

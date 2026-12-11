@@ -150,23 +150,73 @@ public class MappingsController(ManifestService manifestService, IFileProvider p
         }
     }
 
+    // The current mapping: the newest stored file, as a one-item array. With ?version= (44.00, CL-61084164,
+    // or a build name), every stored file of that build instead.
     [HttpGet]
-    public IActionResult ListMappings()
+    public IActionResult ListMappings([FromQuery] string? version = null)
     {
-        var files = MappingStore.List().Select(file => new
+        var files = MappingStore.List().ToList();
+        if (string.IsNullOrWhiteSpace(version))
+            return Ok(files.Take(1).Select(Describe).ToList());
+
+        var matched = files.Where(f => MappingInfo.Matches(f.Name, version)).ToList();
+        if (matched.Count == 0)
+            return NotFound(new
+            {
+                message = $"No stored mapping for version '{version.Trim()}'.",
+                availableVersions = files.Select(f => MappingInfo.Version(f.Name)).Distinct().ToList()
+            });
+        return Ok(matched.Select(Describe).ToList());
+    }
+
+    // Every stored mapping, the past ones included, newest first, in the same shape as the list above.
+    [HttpGet("all")]
+    public IActionResult ListAllMappings()
+        => Ok(MappingStore.List().Select(Describe).ToList());
+
+    private object Describe(FileInfo file)
+    {
+        var info = MappingInfo.Get(file);
+        var proto = Request.Headers["X-Forwarded-Proto"].ToString().Split(',')[0].Trim();
+        var scheme = proto is "http" or "https" ? proto : Request.Scheme;
+        return new
         {
-            fileName = file.Name, size = file.Length, modifiedUtc = file.LastWriteTimeUtc,
-            downloadUrl = DownloadUrl(file.Name)
-        }).ToList();
-        return Ok(new { count = files.Count, directory = MappingStore.DirectoryPath, files });
+            hash = info.Hash,
+            fileName = file.Name,
+            size = file.Length,
+            url = $"{scheme}://{Request.Host}{DownloadUrl(file.Name)}",
+            jsonUrl = (string?)null,
+            uploadedAt = file.LastWriteTimeUtc,
+            meta = new
+            {
+                version = MappingInfo.Version(file.Name),
+                compressionMethod = info.Compression,
+                platform = MappingInfo.Platform(file.Name),
+                source = "FLJP",
+                enumCount = info.Enums,
+                structCount = info.Structs
+            }
+        };
     }
 
     [HttpGet("{fileName}")]
     public IActionResult DownloadMapping([FromRoute] string fileName)
     {
         var file = MappingStore.Find(fileName);
-        return file == null ? NotFound(new { message = $"No stored mapping named '{fileName}'." })
-            : PhysicalFile(file.FullName, "application/octet-stream", file.Name);
+        if (file == null)
+        {
+            // Renamed to the build name: send old links to the new one.
+            if (MappingStore.Alias(fileName) is { } renamed) return RedirectPermanent(DownloadUrl(renamed)!);
+            return NotFound(new { message = $"No stored mapping named '{fileName}'." });
+        }
+
+        // Stored mappings never change under the same name, so clients and the CDN may keep them; the
+        // Last-Modified/ETag pair lets a repeat request end in a 304 instead of resending megabytes.
+        Response.Headers.CacheControl = "public, max-age=3600";
+        var etag = new Microsoft.Net.Http.Headers.EntityTagHeaderValue(
+            $"\"{file.Length:x}-{file.LastWriteTimeUtc.Ticks:x}\"");
+        return PhysicalFile(file.FullName, "application/octet-stream", file.Name,
+            new DateTimeOffset(file.LastWriteTimeUtc), etag, enableRangeProcessing: true);
     }
 
     private object? RowStructsReport(Services.Mappings.RowStructInference.RowStructScanner.Result? result, string? error)

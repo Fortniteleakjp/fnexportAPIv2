@@ -103,6 +103,7 @@ namespace CUE4Parse.UE4.Readers
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override unsafe void Serialize(byte* ptr, int length)
         {
+            CheckReadSize(length); // a corrupt length must throw, not read past the buffer
             Unsafe.CopyBlockUnaligned(ref ptr[0], ref _data[Position], (uint) length);
             Position += length;
         }
@@ -128,6 +129,6 @@ namespace CUE4Parse.UE4.Readers
             Position += size;
         }
 
-        public override object Clone() => new FByteArchive(Name, _data, Versions) {Position = Position};
+        public override object Clone() => new FByteArchive(Name, _data, Length, Versions) {Position = Position};
     }
 }

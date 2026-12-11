@@ -114,6 +114,21 @@ public static class AesKeyPicker
         // archives can still confirm a candidate, but they cannot refute one: some readers drop the bytes
         // TestAesKey needs once they are mounted. So a match here is proof, and no match is only "unknown".
         var mounted = Encrypted(provider.MountedVfs, guid);
+
+        // Cheapest proof first: a candidate equal to the key the mounted archives were opened with (see
+        // below). Test-decrypting every mounted archive reads their check bytes — over the network for
+        // streamed builds — which took tens of seconds per request in the normal, already-keyed state.
+        if (mounted.Count > 0 && TryMatchApplied(provider, guid, ordered, out var appliedMatch))
+        {
+            return new Result
+            {
+                Key = appliedMatch,
+                Validated = true,
+                Tested = ordered.Count,
+                Reason = $"Matches the key the {mounted.Count} mounted encrypted archive(s) were opened with."
+            };
+        }
+
         if (mounted.Count > 0)
         {
             var (key, reader, _) = FirstAccepted(ordered, mounted);
@@ -133,21 +148,7 @@ public static class AesKeyPicker
         // with (mounting checks it against the archive), so a candidate equal to it is proven too. Without
         // this, the normal state after startup — key loaded from aes.json, nothing waiting — fell through to
         // the highest-ranked candidate, which can be a different key-shaped block in the DLL.
-        if (provider.Keys.TryGetValue(guid, out var applied) && applied != null && !applied.IsDefault && mounted.Count > 0)
-        {
-            var match = ordered.FirstOrDefault(c =>
-                string.Equals(Strip(c), Strip(applied.KeyString), StringComparison.OrdinalIgnoreCase));
-            if (match != null)
-            {
-                return new Result
-                {
-                    Key = match,
-                    Validated = true,
-                    Tested = ordered.Count,
-                    Reason = $"Matches the key the {mounted.Count} mounted encrypted archive(s) were opened with."
-                };
-            }
-        }
+        // (That check runs first, above, because it needs no I/O.)
 
         return new Result
         {
@@ -196,6 +197,19 @@ public static class AesKeyPicker
     /// Unencrypted readers are excluded because TestAesKey trivially accepts any key for them, which would
     /// "validate" a wrong key.
     /// </summary>
+    private static bool TryMatchApplied(AbstractVfsFileProvider provider, FGuid guid, List<string> ordered, out string match)
+    {
+        match = null!;
+        if (!provider.Keys.TryGetValue(guid, out var applied) || applied == null || applied.IsDefault) return false;
+
+        var found = ordered.FirstOrDefault(c =>
+            string.Equals(Strip(c), Strip(applied.KeyString), StringComparison.OrdinalIgnoreCase));
+        if (found == null) return false;
+
+        match = found;
+        return true;
+    }
+
     private static string Strip(string key) => key.Trim().StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? key.Trim()[2..] : key.Trim();
 
     private static List<IAesVfsReader> Encrypted(IEnumerable<IAesVfsReader> readers, FGuid guid)

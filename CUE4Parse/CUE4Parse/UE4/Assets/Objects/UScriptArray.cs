@@ -34,10 +34,10 @@ public class UScriptArray
         InnerType = tagData?.InnerType ?? throw new ParserException(Ar, "UScriptArray needs inner type");
         var elementCount = Ar.Read<int>();
 
-        if (elementCount > Ar.Length - Ar.Position)
+        if (elementCount < 0 || elementCount > Ar.RemainingBytes)
         {
             throw new ParserException(Ar,
-                $"ArrayProperty element count {elementCount} is larger than the remaining archive size {Ar.Length - Ar.Position}");
+                $"ArrayProperty element count {elementCount} does not fit in the remaining {Ar.RemainingBytes} bytes");
         }
 
         if (Ar.HasUnversionedProperties || type is ReadType.RAW || Ar.Game < GAME_UE4_0)

@@ -112,8 +112,9 @@ namespace FortnitePorting.Controllers
             if (!string.IsNullOrWhiteSpace(lang) && !lang.Equals("en", StringComparison.OrdinalIgnoreCase))
                 locData = LocalizationService.Load(_provider, lang, scope: _scope);
             var icons = BuildOfferCatalogIndex(readers);
-            var results = PageSlice.From(sources, page, pageSize).Select(source => source.AssetKind == OfferCatalogDisplayAssetKind
-                ? ExtractOfferCatalogDisplayAsset(source.Path, locData) : ExtractCosmetic(source.Path, locData, icons)).ToList();
+            var results = PageSlice.From(sources, page, pageSize).Select(source => CachedExtract(source, lang, () =>
+                source.AssetKind == OfferCatalogDisplayAssetKind
+                    ? ExtractOfferCatalogDisplayAsset(source.Path, locData) : ExtractCosmetic(source.Path, locData, icons))).ToList();
             return JsonResponse.Result(new
             {
                 query = q, category, pakName, includeOffers,
@@ -172,8 +173,29 @@ namespace FortnitePorting.Controllers
                 // Every candidate is listed so an ambiguous ID can be narrowed by the caller.
                 matchCount = match.Candidates.Count,
                 matches = match.Candidates,
-                result = ExtractCosmetic(match.Path, locData, offerCatalogIndex)
+                result = CachedExtract(new ResultSource(match.Path, CosmeticAssetKind), lang,
+                    () => ExtractCosmetic(match.Path, locData, offerCatalogIndex))
             });
+        }
+
+        /// <summary>
+        /// Parsing a cosmetic package is the expensive part of every cosmetics response, and the same
+        /// items are asked for again and again (page 1 of a search, popular IDs). The extracted object is
+        /// cached per build, asset and language; the cache is dropped on every reload. Results that carry
+        /// an error are not cached, so a transient failure is retried on the next request.
+        /// </summary>
+        private object CachedExtract(ResultSource source, string? lang, Func<object> extract)
+        {
+            var language = string.IsNullOrWhiteSpace(lang) ? "en" : lang.Trim().ToLowerInvariant();
+            var key = $"cosmetic:{_scope}:{CacheRegistry.Generation}:{source.AssetKind}:{language}:{source.Path}";
+            if (_cache.TryGetValue(key, out object? cached) && cached != null) return cached;
+
+            var value = extract();
+            if (value.GetType().GetProperty("error") == null)
+            {
+                _cache.Set(key, value, new MemoryCacheEntryOptions { SlidingExpiration = TimeSpan.FromMinutes(30) });
+            }
+            return value;
         }
 
     }

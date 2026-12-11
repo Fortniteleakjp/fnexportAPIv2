@@ -1,7 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace FortnitePorting.Services;
 
@@ -86,11 +90,28 @@ public static class AesImmediateScanner
             // The largest immediate offset decides how far past a match we still read.
             int reach = offsets.Max() + 4;
             int limit = data.Length - Math.Max(pattern.Length, reach);
+            if (limit < 0) continue;
 
-            for (int i = 0; i <= limit; i++)
+            // Every pattern starts with a fixed byte, so the scan jumps between occurrences of it
+            // (vectorised IndexOf) instead of testing every offset, and the file is split across cores.
+            // Matches are merged in offset order afterwards, so the first offset of a key still wins.
+            var first = (byte)pattern[0];
+            var hits = ScanChunks(limit + 1, (start, end, found) =>
             {
-                if (!Matches(pattern, data, i)) continue;
+                var span = data.AsSpan();
+                int i = start;
+                while (i < end)
+                {
+                    int next = span.Slice(i, end - i).IndexOf(first);
+                    if (next < 0) break;
+                    i += next;
+                    if (Matches(pattern, data, i)) found.Add(i);
+                    i++;
+                }
+            });
 
+            foreach (var i in hits)
+            {
                 var key = new byte[KeyBytes];
                 for (int j = 0; j < offsets.Length; j++)
                 {
@@ -142,15 +163,29 @@ public static class AesImmediateScanner
     private static void FindConstantLoads(byte[] data, PeSections image, Dictionary<string, Candidate> best)
     {
         const int returnLength = 22;
-        const int copyLength = 14;
 
-        for (int i = 0; i + returnLength <= data.Length; i++)
+        int count = data.Length - returnLength + 1;
+        if (count <= 0) return;
+
+        // Find the offsets that start either shape in parallel, then apply them in offset order so a key
+        // seen by several instructions ends up exactly as the sequential scan would leave it.
+        var hits = ScanChunks(count, (start, end, found) =>
         {
-            if (data[i] == 0x0F && IsVectorLoad(data[i + 1]) && data[i + 2] == 0x05
-                && data[i + 7] == 0x0F && IsVectorStore(data[i + 8]) && data[i + 9] == 0x41 && data[i + 10] == 0x10
-                && data[i + 11] == 0x0F && IsVectorLoad(data[i + 12]) && data[i + 13] == 0x05
-                && data[i + 18] == 0x0F && IsVectorStore(data[i + 19]) && data[i + 20] == 0x01
-                && data[i + 21] == 0xC3)
+            var span = data.AsSpan();
+            int i = start;
+            while (i < end)
+            {
+                int next = span.Slice(i, end - i).IndexOfAny((byte)0x0F, (byte)0x48);
+                if (next < 0) break;
+                i += next;
+                if (IsConstantReturn(data, i) || IsConstantCopy(data, i)) found.Add(i);
+                i++;
+            }
+        });
+
+        foreach (var i in hits)
+        {
+            if (IsConstantReturn(data, i))
             {
                 var high = image.RipTarget(i + 7, BitConverter.ToInt32(data, i + 3));
                 var low = image.RipTarget(i + 18, BitConverter.ToInt32(data, i + 14));
@@ -159,10 +194,7 @@ public static class AesImmediateScanner
                     Add(data, image, low.Value, CandidateKind.ConstantReturn, 0, i, best);
                 }
             }
-            else if (data[i] == 0x48 && data[i + 1] == 0x8D && data[i + 2] == 0x15
-                     && data[i + 7] == 0x41 && data[i + 8] == 0xB8 && data[i + 9] == 0x20
-                     && data[i + 10] == 0x00 && data[i + 11] == 0x00 && data[i + 12] == 0x00
-                     && data[i + 13] == 0xE8 && i + copyLength <= data.Length)
+            else if (IsConstantCopy(data, i))
             {
                 var source = image.RipTarget(i + 7, BitConverter.ToInt32(data, i + 3));
                 if (source != null)
@@ -171,6 +203,44 @@ public static class AesImmediateScanner
                 }
             }
         }
+    }
+
+    // Callers guarantee i + 22 <= data.Length (the longer of the two shapes).
+    private static bool IsConstantReturn(byte[] data, int i) =>
+        data[i] == 0x0F && IsVectorLoad(data[i + 1]) && data[i + 2] == 0x05
+        && data[i + 7] == 0x0F && IsVectorStore(data[i + 8]) && data[i + 9] == 0x41 && data[i + 10] == 0x10
+        && data[i + 11] == 0x0F && IsVectorLoad(data[i + 12]) && data[i + 13] == 0x05
+        && data[i + 18] == 0x0F && IsVectorStore(data[i + 19]) && data[i + 20] == 0x01
+        && data[i + 21] == 0xC3;
+
+    private static bool IsConstantCopy(byte[] data, int i) =>
+        data[i] == 0x48 && data[i + 1] == 0x8D && data[i + 2] == 0x15
+        && data[i + 7] == 0x41 && data[i + 8] == 0xB8 && data[i + 9] == 0x20
+        && data[i + 10] == 0x00 && data[i + 11] == 0x00 && data[i + 12] == 0x00
+        && data[i + 13] == 0xE8;
+
+    /// <summary>
+    /// Runs <paramref name="scan"/> over [0, count) split into per-core chunks and returns every offset it
+    /// reported, in ascending order. Each chunk only reports offsets inside its own range.
+    /// </summary>
+    private static List<int> ScanChunks(int count, Action<int, int, List<int>> scan)
+    {
+        const int minChunk = 4 * 1024 * 1024;
+        int chunks = Math.Max(1, Math.Min(Environment.ProcessorCount * 4, count / minChunk));
+        int size = (count + chunks - 1) / chunks;
+        var perChunk = new List<int>[chunks];
+        Parallel.For(0, chunks, c =>
+        {
+            int start = c * size;
+            int end = Math.Min(count, start + size);
+            var found = new List<int>();
+            if (start < end) scan(start, end, found);
+            perChunk[c] = found;
+        });
+
+        var all = new List<int>();
+        foreach (var found in perChunk) all.AddRange(found);
+        return all;
     }
 
     private static bool IsVectorLoad(byte opcode) => opcode is 0x28 or 0x10;
@@ -287,12 +357,99 @@ public static class AesImmediateScanner
         return ordered;
     }
 
-    /// <summary>Reads a file into memory and scans it with <see cref="Find(byte[])"/>.</summary>
+    // Bump when the scan logic changes so stale sidecar results are ignored.
+    private const int ResultFormat = 2;
+
+    // One scan per file version: concurrent callers share it, later callers reuse the result.
+    private static readonly ConcurrentDictionary<string, Lazy<List<Candidate>>> FileResults = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Reads a file into memory and scans it with <see cref="Find(byte[])"/>. The result is cached per
+    /// file version (path, size, last write time) in memory and in a small sidecar next to the file, so a
+    /// multi-hundred-MB binary is only scanned once — even across restarts and concurrent requests.
+    /// </summary>
     public static List<Candidate> FindInFile(string path)
     {
         var fi = new FileInfo(path);
         if (!fi.Exists) return new List<Candidate>();
-        return Find(File.ReadAllBytes(path));
+
+        var identity = $"{fi.FullName}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+        var lazy = FileResults.GetOrAdd(identity, _ => new Lazy<List<Candidate>>(
+            () => LoadOrScan(fi, identity), LazyThreadSafetyMode.ExecutionAndPublication));
+        try
+        {
+            // Hand out a copy: callers may reorder or trim the list.
+            return new List<Candidate>(lazy.Value);
+        }
+        catch
+        {
+            // A failed scan (I/O error, file replaced mid-read) must not be cached forever.
+            FileResults.TryRemove(new KeyValuePair<string, Lazy<List<Candidate>>>(identity, lazy));
+            throw;
+        }
+    }
+
+    private sealed class SidecarResult
+    {
+        public int Format { get; set; }
+        public string Identity { get; set; } = "";
+        public List<Candidate> Candidates { get; set; } = new();
+    }
+
+    private static bool IsUnderProjectRoot(string fullPath)
+    {
+        try
+        {
+            var root = Path.GetFullPath(AppPaths.ProjectRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                       + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return fullPath.StartsWith(root, comparison);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static List<Candidate> LoadOrScan(FileInfo fi, string identity)
+    {
+        var sidecar = fi.FullName + ".aescandidates.json";
+        try
+        {
+            if (File.Exists(sidecar))
+            {
+                var stored = JsonSerializer.Deserialize<SidecarResult>(File.ReadAllText(sidecar));
+                if (stored != null && stored.Format == ResultFormat && stored.Identity == identity)
+                {
+                    return stored.Candidates;
+                }
+            }
+        }
+        catch
+        {
+            // Unreadable sidecar: fall through and rescan.
+        }
+
+        var result = Find(File.ReadAllBytes(fi.FullName));
+
+        // Only persist next to files this app downloaded itself; never write into a game install.
+        if (!IsUnderProjectRoot(fi.FullName)) return result;
+
+        try
+        {
+            var tmp = sidecar + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(new SidecarResult
+            {
+                Format = ResultFormat, Identity = identity, Candidates = result
+            }));
+            File.Move(tmp, sidecar, overwrite: true);
+        }
+        catch
+        {
+            // The sidecar is only an optimisation (read-only directory etc.).
+        }
+
+        return result;
     }
 
     private static bool Matches(int[] pattern, byte[] data, int at)

@@ -6,6 +6,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);1591</NoWarn>
+    <!-- The full-text search index is memory-mapped and read through pointers. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Overridden by the release workflow with the tag it is about to publish (-p:Version=1.1.N).
          The placeholder marks a local build, which the auto-updater refuses to replace. -->
     <Version Condition="'$(Version)' == ''">0.0.0-dev</Version>
