@@ -305,14 +305,14 @@ namespace FortnitePorting.Controllers
                 // can safely pass image=true and still get JSON when the asset isn't a texture.
                 if (image && asset is UTexture2D texture)
                 {
-                    var cTexture = texture.Decode();
+                    var cTexture = texture.Decode(PngExport.Options);
                     if (cTexture == null)
                     {
                         return Problem("Failed to decode the texture into a CTexture.", statusCode: StatusCodes.Status500InternalServerError);
                     }
 
                     string ext;
-                    var imageBytes = cTexture.Encode(ETextureFormat.Png, false, out ext);
+                    var imageBytes = cTexture.Encode(PngExport.Options, out ext);
                     var contentType = "image/png";
 
                     var entryToCache = new CacheEntry { Content = imageBytes, ContentType = contentType };

@@ -25,7 +25,7 @@ public sealed partial class BuildHistoryStore
     private readonly string _rootDir;
     private readonly object _sync = new();
 
-    /// <summary>Number of builds whose manifest is kept (current + previous by default).</summary>
+    /// <summary>Number of builds whose manifest is kept, the live one included (default 3: live + the two before it).</summary>
     public int RetainedBuilds { get; }
 
     public BuildHistoryStore(string rootDir)
@@ -36,7 +36,7 @@ public sealed partial class BuildHistoryStore
 
         RetainedBuilds = int.TryParse(Environment.GetEnvironmentVariable("BUILD_HISTORY_KEEP"), out var keep) && keep >= 1
             ? keep
-            : 2;
+            : 3;
     }
 
     /// <summary>Root of the history directory (<c>&lt;project&gt;/build_history</c>).</summary>
@@ -180,19 +180,28 @@ public sealed partial class BuildHistoryStore
     }
 
     /// <summary>
-    /// Applies the retention policy: every build except the newest <see cref="RetainedBuilds"/> loses
-    /// its archived data. Returns the builds that were pruned.
+    /// Applies the retention policy: every build except the newest <see cref="RetainedBuilds"/> (by
+    /// changelist, <paramref name="liveBuild"/> always first) loses its archived data. Builds imported by
+    /// hand (<c>POST /api/v1/versions/import</c>) count like any other, so at most RetainedBuilds builds
+    /// are ever kept. Returns the builds that were pruned.
     /// </summary>
-    public List<string> ApplyRetention()
+    public List<string> ApplyRetention(string? liveBuild = null)
     {
         var stale = GetBuilds()
             .Where(b => b.HasManifest)
+            .OrderByDescending(b => string.Equals(b.BuildVersion, liveBuild, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(b => long.TryParse(b.Changelist, out var cl) ? cl : 0)
+            .ThenByDescending(b => b.ArchivedUtc)
             .Skip(RetainedBuilds)
             .Select(b => b.BuildVersion)
             .ToList();
 
         return stale.Where(PruneBuildData).ToList();
     }
+
+    /// <summary>True for a build whose manifest was imported by hand rather than archived from Epic.</summary>
+    public static bool IsImported(ArchivedBuild build)
+        => build.ManifestId.StartsWith("imported:", StringComparison.Ordinal);
 
     // ---------------------------------------------------------------- AES keys
 
@@ -256,6 +265,11 @@ public sealed partial class BuildHistoryStore
     /// <summary>True when a changelist between these two builds is already recorded.</summary>
     public bool HasDiff(string fromBuild, string toBuild) => File.Exists(DiffPath(fromBuild, toBuild));
 
+    private long _diffRevision;
+
+    /// <summary>Changes whenever a changelist is recorded or deleted through this store.</summary>
+    public long DiffRevision => Interlocked.Read(ref _diffRevision);
+
     public void SaveDiff(BuildDiff diff)
     {
         lock (_sync)
@@ -263,11 +277,21 @@ public sealed partial class BuildHistoryStore
             System.IO.Directory.CreateDirectory(DiffDirectory);
             var path = DiffPath(diff.FromBuild, diff.ToBuild);
             var tmp = path + ".tmp";
-            File.WriteAllText(tmp, JsonConvert.SerializeObject(diff, Formatting.Indented));
+            // Streamed: a changelist can be 70+ MB of JSON, which as one string needs twice that.
+            using (var writer = new JsonTextWriter(new StreamWriter(tmp)) { Formatting = Formatting.Indented })
+            {
+                JsonSerializer.CreateDefault().Serialize(writer, diff);
+            }
             File.Move(tmp, path, overwrite: true);
+            Interlocked.Increment(ref _diffRevision);
         }
     }
 
+    /// <summary>
+    /// Reads a recorded changelist. Null when there is none, or when the file is not valid JSON, in which
+    /// case comparing the builds again repairs it. Anything else (out of memory, an I/O error) is thrown:
+    /// the record is fine, and treating it as missing would set off a needless comparison.
+    /// </summary>
     public BuildDiff? LoadDiff(string fromBuild, string toBuild)
     {
         var path = DiffPath(fromBuild, toBuild);
@@ -278,16 +302,22 @@ public sealed partial class BuildHistoryStore
 
         try
         {
-            return JsonConvert.DeserializeObject<BuildDiff>(File.ReadAllText(path));
+            using var reader = new JsonTextReader(new StreamReader(path));
+            return JsonSerializer.CreateDefault().Deserialize<BuildDiff>(reader);
         }
-        catch (Exception ex)
+        catch (JsonException ex) when (ex.InnerException is not OutOfMemoryException)
         {
             Console.WriteLine($"Recorded changelist {fromBuild} -> {toBuild} unreadable: {ex.Message}");
             return null;
         }
     }
 
-    public bool DeleteDiff(string fromBuild, string toBuild) => TryDeleteFile(DiffPath(fromBuild, toBuild));
+    public bool DeleteDiff(string fromBuild, string toBuild)
+    {
+        var deleted = TryDeleteFile(DiffPath(fromBuild, toBuild));
+        Interlocked.Increment(ref _diffRevision);
+        return deleted;
+    }
 
     /// <summary>Lists every recorded changelist as a (from, to) pair, with its file size.</summary>
     public List<(string From, string To, long Bytes, DateTime WrittenUtc)> ListDiffs()
@@ -344,7 +374,7 @@ public sealed partial class BuildHistoryStore
 
             return string.IsNullOrEmpty(header.FromBuild) || string.IsNullOrEmpty(header.ToBuild) ? null : header;
         }
-        catch
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             return null;
         }

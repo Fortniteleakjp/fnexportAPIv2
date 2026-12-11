@@ -226,26 +226,28 @@ public sealed class LocalizationController : ControllerBase
         var matches = new List<(string Namespace, string Key, string Language, string Value)>();
         var truncated = false;
 
+        // Each language is scanned over a flat copy of its table, split across cores. AsOrdered + Take keeps
+        // the collected set deterministic when the cap is hit.
         foreach (var language in languages)
         {
-            foreach (var entry in LocalizationService.Load(_provider, language, scope: _scope))
+            var entries = LocalizationService.Entries(LocalizationService.Load(_provider, language, scope: _scope));
+            var remaining = MaxCollectedMatches - matches.Count;
+            var found = entries
+                .AsParallel().AsOrdered()
+                .Where(entry => matcher(entry.Value))
+                .Take(remaining)
+                .ToList();
+
+            foreach (var entry in found)
             {
-                foreach (var pair in entry.Value)
-                {
-                    if (!matcher(pair.Value)) continue;
-
-                    matches.Add((entry.Key, pair.Key, language, pair.Value));
-                    if (matches.Count >= MaxCollectedMatches)
-                    {
-                        truncated = true;
-                        break;
-                    }
-                }
-
-                if (truncated) break;
+                matches.Add((entry.Namespace, entry.Key, language, entry.Value));
             }
 
-            if (truncated) break;
+            if (matches.Count >= MaxCollectedMatches)
+            {
+                truncated = true;
+                break;
+            }
         }
 
         // The tables are hash maps, so a stable order has to be imposed before the result is cut down.

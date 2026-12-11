@@ -7,11 +7,23 @@ using Newtonsoft.Json;
 namespace FortnitePorting.Services;
 
 /// <summary>
-/// Service that loads encryption keys.
+/// Loads the AES keys before the archives are mounted.
+/// <para>
+/// Main key, in this order — each candidate is proven by decrypting an archive that needs it
+/// (<see cref="AesKeyPicker"/>), so a stale or wrong key is never applied:
+///   1. aes.json — the key that worked last time (no network).
+///   2. The Unreal Editor for Fortnite build (manifest from fljpapi, files from Epic's CDN): its Common DLL
+///      carries the same pak key, found by a static scan (<see cref="UefnAesExtractor"/>).
+/// External key lists are never used: every key comes from our own sources.
+/// Dynamic (per-pak) keys come from Epic's keychain via fljpapi (<see cref="KeychainService"/>); the
+/// AesKeyMonitorService keeps adding them afterwards.
+/// </para>
 /// </summary>
 public static class EncryptionKeyLoader
 {
-    private static readonly HttpClient _httpClient = new();
+    private static readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromMinutes(10) };
+    private static readonly FGuid MainGuid = new(0, 0, 0, 0);
+    private const string CommonDll = "UnrealEditorFortnite-Common-Win64-Shipping.dll";
 
     private static string GetAesFilePath(string rootDir)
     {
@@ -22,150 +34,170 @@ public static class EncryptionKeyLoader
         return Path.Combine(rootDir, "aes.json");
     }
 
-    /// <summary>
-    /// Retrieves encryption keys from FortniteAPI.com and registers them with the provider.
-    /// </summary>
-    public static async Task LoadEncryptionKeysAsync(DefaultFileProvider provider, string rootDir)
+    public static async Task LoadEncryptionKeysAsync(DefaultFileProvider provider, string rootDir, string? gameBuild = null)
     {
-        Console.WriteLine($"Retrieving AES keys (primary: {AesKeyService.PrimarySource}, fallback: {AesKeyService.FallbackSource})...");
+        if (string.IsNullOrEmpty(rootDir)) rootDir = AppPaths.ProjectRoot;
 
-        FortniteApiAesResponse? aesData = null;
-        bool isLocalFallback = false;
-        const int MaxRetries = 3;
+        // The build's own mapping is generated from the same UEFN build, so it starts now, beside the key
+        // extraction (they share the Common DLL download), instead of after the archives are mounted.
+        Mappings.WineMappingGenerator.EnsureAsync(provider, rootDir, gameBuild);
+        var aesFilePath = GetAesFilePath(rootDir);
+        var saved = ReadSaved(aesFilePath);
+        var needsMain = provider.RequiredKeys.Contains(MainGuid);
 
-        for (int i = 0; i <= MaxRetries; i++)
+        string? mainKey = null;
+        var source = "";
+
+        // 1. The key that worked last time.
+        if (!string.IsNullOrEmpty(saved?.MainKey) && (!needsMain || AesKeyPicker.Validate(provider, MainGuid, saved.MainKey)))
         {
-            // Try api.fortniteapi.com first, then fall back to uedb.dev.
-            var (data, source) = await AesKeyService.FetchAsync(_httpClient, msg => Console.WriteLine($"✗ {msg}"));
-            if (data?.MainKey != null)
-            {
-                aesData = data;
-                Console.WriteLine($"✓ Retrieved AES keys from {source}");
-                break;
-            }
-
-            if (i < MaxRetries)
-            {
-                Console.WriteLine($"Both AES sources failed (attempt {i + 1}/{MaxRetries + 1}). Retrying in 30 seconds...");
-                await Task.Delay(TimeSpan.FromSeconds(30));
-            }
-            else
-            {
-                Console.WriteLine("Attempting to load keys from the local backup...");
-            }
+            mainKey = saved.MainKey;
+            source = "aes.json";
         }
 
-        // Load from local storage if the API request failed or the data is invalid
-        if (aesData?.MainKey is null)
+        // 2. Our own extraction from the UEFN build's Common DLL. Third-party key lists are not used.
+        if (mainKey == null)
         {
+            var started = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                var aesFilePath = GetAesFilePath(rootDir);
-                if (File.Exists(aesFilePath))
+                Console.WriteLine("Extracting the main AES key from the UEFN build (manifest via fljpapi, files from Epic)...");
+                var dl = await UefnAesExtractor.DownloadAsync(rootDir, _httpClient, CommonDll, msg => Console.WriteLine($"  {msg}"), false, default, gameBuild);
+                var fetched = started.Elapsed.TotalSeconds;
+                var candidates = AesImmediateScanner.OrderCandidates(null, null, AesImmediateScanner.FindInFile(dl.LocalPath));
+                var scanned = started.Elapsed.TotalSeconds;
+                var pick = AesKeyPicker.Pick(provider, MainGuid, candidates);
+                Console.WriteLine($"  UEFN extraction: DLL {(dl.Downloaded ? "downloaded" : "cached")} {fetched:F1}s, " +
+                                  $"scan {scanned - fetched:F1}s ({candidates.Count} candidates), verify {started.Elapsed.TotalSeconds - scanned:F1}s");
+                if (pick.Key != null && (pick.Validated || !needsMain))
                 {
-                    var json = await File.ReadAllTextAsync(aesFilePath);
-                    aesData = JsonConvert.DeserializeObject<FortniteApiAesResponse>(json);
-                    isLocalFallback = true;
-                    Console.WriteLine($"✓ Loaded keys from local '{Path.GetFileName(aesFilePath)}'.");
+                    mainKey = pick.Key;
+                    source = $"UEFN {dl.Build}";
                 }
                 else
                 {
-                    Console.WriteLine($"✗ Local backup file not found: {aesFilePath}");
+                    Console.WriteLine($"✗ UEFN: {pick.Reason}");
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"✗ Failed to read the local file: {ex.Message}");
+                Console.WriteLine($"✗ UEFN extraction failed: {ex.Message}");
             }
         }
 
-        if (aesData?.MainKey is null)
+        // An unverifiable saved key beats nothing at all.
+        if (mainKey == null && !string.IsNullOrEmpty(saved?.MainKey))
+        {
+            mainKey = saved.MainKey;
+            source = "aes.json (unverified)";
+        }
+
+        if (mainKey == null)
         {
             Console.WriteLine("✗ Error: Could not obtain a valid AES key.");
-            throw new Exception("Could not obtain an AES key (from the API or locally)");
+            throw new Exception("Could not obtain the main AES key (aes.json and the UEFN extraction both failed)");
         }
-            
-        Console.WriteLine($"AES key version: {aesData.Version}");
-            
-        int loadedKeyCount = 0;
-            
-        // Register the main key (registered with a zero GUID)
-        if (!string.IsNullOrEmpty(aesData.MainKey))
-        {
-            try
-            {
-                var mainGuid = new FGuid(0, 0, 0, 0);
-                var mainAesKey = new FAesKey(aesData.MainKey);
-                provider.SubmitKey(mainGuid, mainAesKey);
-                loadedKeyCount++;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error registering the main key: {ex.Message}");
-            }
-        }
-        
-        // Register the dynamic keys
-        foreach (var dynamicKey in aesData.DynamicKeys)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(dynamicKey.Key) || string.IsNullOrEmpty(dynamicKey.Guid))
-                    continue;
-                
-                FGuid guid;
-                
-                // Parse the GUID
-                if (dynamicKey.Guid == "00000000-00000000-00000000-00000000" ||
-                    dynamicKey.Guid.Replace("-", "").Replace("0", "") == "")
-                {
-                    guid = new FGuid(0, 0, 0, 0);
-                }
-                else
-                {
-                    var hexStr = dynamicKey.Guid.Replace("-", "");
-                    
-                    if (hexStr.Length == 32)
-                    {
-                        var a = Convert.ToUInt32(hexStr.Substring(0, 8), 16);
-                        var b = Convert.ToUInt32(hexStr.Substring(8, 8), 16);
-                        var c = Convert.ToUInt32(hexStr.Substring(16, 8), 16);
-                        var d = Convert.ToUInt32(hexStr.Substring(24, 8), 16);
-                        guid = new FGuid(a, b, c, d);
-                    }
-                    else
-                    {
-                        guid = new FGuid(dynamicKey.Guid);
-                    }
-                }
-                
-                var aesKey = new FAesKey(dynamicKey.Key);
-                provider.SubmitKey(guid, aesKey);
-                loadedKeyCount++;
-            }
-            catch (Exception keyEx)
-            {
-                Console.WriteLine($"Key registration error ({dynamicKey.Name}): {keyEx.Message}");
-            }
-        }
-        
-        Console.WriteLine($"✓ Registered encryption keys with the provider: {loadedKeyCount} key(s)");
 
-        // Save only when the keys were retrieved from the API
-        if (!isLocalFallback)
+        var loaded = 0;
+        try
         {
-            // Save the retrieved key information to a file
+            provider.SubmitKey(MainGuid, new FAesKey(mainKey));
+            loaded++;
+            Console.WriteLine($"✓ Main AES key from {source}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error registering the main key: {ex.Message}");
+        }
+
+        // Dynamic keys: Epic's keychain first, then what was saved or came with a third-party list.
+        var dynamicKeys = new Dictionary<string, DynamicKey>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var (guid, entry) in await KeychainService.FetchAsync())
+            {
+                if (!string.IsNullOrWhiteSpace(entry.Aes))
+                {
+                    dynamicKeys[NormalizeGuid(guid)] = new DynamicKey { Guid = guid, Key = entry.Aes, Name = entry.Item };
+                }
+            }
+            Console.WriteLine($"✓ Keychain: {dynamicKeys.Count} key(s)");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"✗ Keychain unavailable ({ex.Message}); using saved dynamic keys.");
+        }
+        foreach (var k in (saved?.DynamicKeys ?? new()))
+        {
+            if (!string.IsNullOrEmpty(k.Guid) && !string.IsNullOrEmpty(k.Key)) dynamicKeys.TryAdd(NormalizeGuid(k.Guid), k);
+        }
+
+        foreach (var k in dynamicKeys.Values)
+        {
             try
             {
-                var aesFilePath = GetAesFilePath(rootDir);
-                var json = JsonConvert.SerializeObject(aesData, Formatting.Indented);
-                await File.WriteAllTextAsync(aesFilePath, json);
-                Console.WriteLine($"✓ Saved the latest AES key information to '{Path.GetFileName(aesFilePath)}'.");
+                provider.SubmitKey(ParseGuid(k.Guid), new FAesKey(k.Key));
+                loaded++;
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"✗ Failed to save aes.json: {ex.Message}");
+                Console.WriteLine($"Key registration error ({k.Name}): {ex.Message}");
             }
         }
+        Console.WriteLine($"✓ Registered encryption keys with the provider: {loaded} key(s)");
+
+        // Remember what worked, so the next start needs no network for the main key — but never let an
+        // older build (a historical one being mounted) overwrite the live build's keys.
+        var buildFile = aesFilePath + ".build";
+        var savedBuild = File.Exists(buildFile) ? (await File.ReadAllTextAsync(buildFile)).Trim() : null;
+        if (!string.IsNullOrEmpty(gameBuild) && !string.IsNullOrEmpty(savedBuild)
+            && Version.TryParse(UefnAesExtractor.VersionOf(gameBuild), out var mine)
+            && Version.TryParse(UefnAesExtractor.VersionOf(savedBuild), out var theirs) && mine < theirs)
+        {
+            Console.WriteLine($"Not saving aes.json: {gameBuild} is older than {savedBuild}");
+            return;
+        }
+        try
+        {
+            if (!string.IsNullOrEmpty(gameBuild)) await File.WriteAllTextAsync(buildFile, gameBuild);
+            var record = new FortniteApiAesResponse
+            {
+                Version = saved?.MainKey == mainKey && !string.IsNullOrEmpty(saved?.Version) ? saved!.Version : source,
+                MainKey = mainKey,
+                DynamicKeys = dynamicKeys.Values.ToList()
+            };
+            await File.WriteAllTextAsync(aesFilePath, JsonConvert.SerializeObject(record, Formatting.Indented));
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"✗ Failed to save aes.json: {ex.Message}");
+        }
+    }
+
+    private static FortniteApiAesResponse? ReadSaved(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? JsonConvert.DeserializeObject<FortniteApiAesResponse>(File.ReadAllText(path)) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string NormalizeGuid(string guid) => guid.Replace("-", "").Trim().ToUpperInvariant();
+
+    private static FGuid ParseGuid(string text)
+    {
+        var hex = NormalizeGuid(text);
+        if (hex.Trim('0').Length == 0) return MainGuid;
+        if (hex.Length == 32)
+        {
+            return new FGuid(
+                Convert.ToUInt32(hex[..8], 16), Convert.ToUInt32(hex[8..16], 16),
+                Convert.ToUInt32(hex[16..24], 16), Convert.ToUInt32(hex[24..], 16));
+        }
+        return new FGuid(text);
     }
 }

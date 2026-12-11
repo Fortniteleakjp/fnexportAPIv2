@@ -168,7 +168,7 @@ docker run -p 3849:3849 \
 | `SKIP_MAPPING` | `false` | `.usmap` マッピングのロードを完全にスキップ（省メモリ。一部アセットはデシリアライズ不可に）。 |
 | `LOAD_ALL_VFS` | `false` | 厳選サブセットではなく全 VFS ファイルをマウント。 |
 | `SEARCH_THREADS` | (CPU数) | 内容検索の並列スキャン数。既定は論理 CPU 数（全コア活用）。 |
-| `CONTENT_CACHE_MB` | `unlimited`（無制限） | 内容検索で読み込んだ解凍バイトをキャッシュ。既定は無制限で、PAK状態が変わるまで保持。`0` で無効化、正の値でMB上限を指定可能。 |
+| `CONTENT_CACHE_MB` | ヒープ上限の1/4 | 内容検索で読み込んだ解凍バイトのキャッシュ上限（MB）。`0` で無効化、`unlimited` で上限なし。どの設定でも、ヒープ使用率が65%を超えると追加を止め、75%を超えると解放します。 |
 | `SEARCH_CONTENT_CACHE_MINUTES` | `1440`（24時間） | 内容検索（`/api/v1/search?target=content`）の同一クエリ結果を保持する分数（スライディング）。`0` でキャッシュ無効。 |
 | `SEARCH_PATH_CACHE_MINUTES` | `1440`（24時間） | パス検索（`/api/v1/search`）の同一クエリ結果を保持する分数（スライディング）。`0` でキャッシュ無効。 |
 | `SEARCH_CACHE_MAX_MINUTES` | `10080`（7日） | 検索結果キャッシュの絶対上限。連続ヒットしても、この時間を超えたエントリは破棄されます。 |
@@ -660,6 +660,21 @@ Windows x64とUEFNのDLL一式が必要です。UHTのレイアウトはUE 6.0�
 出力名は `.version` のBranchNameとChangelistから決まり、圧縮方式に応じて `_zs` / `_br` / `_oo` が付きます。
 `load=true` は、生成・検証後のマッピングを現在のプロバイダーに適用し、キャッシュを更新します。UEFNとマウント中のゲームのビルド番号やCLが異なる場合も適用します。ダウンロード時は `X-Usmap-Loaded: true`、`download=false` 時はJSONの `loaded: true` で適用結果を確認できます。
 
+#### Linux での自動生成とエディター用マッピング
+
+Linux では、マウント中のビルドのマッピングを、同じリリースの UEFN の DLL から wine で自動生成します
+（`MAPPINGS_GENERATOR_DIR`、既定 `/opt/mapgen` に生成ツールと wine の prefix を置きます。`MAPPINGS_GENERATOR=false` で無効）。
+ゲーム用は `mappings/<ビルド名>_zs.usmap` に保存し、同じ DLL からエディター専用プロパティを含むマッピング
+（生成ツールの `--include-editor-only`）も作って `mappings/editor/<ビルド名>_zs.usmap` に保存します。
+
+- UEFN の追加データ（optional segment、`.o.uasset`）はエディター専用プロパティを含む並びで保存されていて、
+  パッケージフラグに `PKG_FilterEditorOnly` がありません。そのような部分はエディター用、それ以外はゲーム用のマッピングで読みます。
+  ゲーム用だけでは番号がずれ、Niagara のカーブ（`NiagaraDataInterfaceCurve` など）の値などが正しく読めません。
+- エディター用はサブフォルダーにあるため、`/api/v1/mappings` の一覧や既定のマッピングには出ません。
+- エディター用が無いビルドでは、追加データもゲーム用で読みます（従来どおり）。生成に失敗したビルドは6時間後まで再試行しません。
+- 生成はビルド単位で1つずつ行います（ダウンロードした DLL はビルドごとの作業フォルダーに置き、終わったら消します）。
+  ゲーム用が既にあるビルドでも、エディター用が無ければ生成します。`MAPPINGS_GENERATOR_EDITOR=false` でエディター用の生成と読み込みを止めます。
+
 #### DataTable の行構造体の補完（`inferRowStructs`）
 
 UEFN の DLL には、ゲーム本体だけにコンパイルされている GameFeature プラグインの型が入っていません
@@ -681,7 +696,8 @@ cook 済みの行データ（unversioned プロパティ）から型を推定し
 - 生成ツールが `--extra` 未対応の古いものだった場合は補完なしのマッピングを返し、`rowStructs.error`／`X-Usmap-Inferred-Error` に理由を入れます。
 - 生成ツール（`UEFNStaticMappingsGenerator.exe`）を API を通さず単体で実行した場合も、隣の `RowStructInferrer.exe` が
   インストール済みのゲームから同じ推定を行い、出力に加えます（`--no-infer` で無効化）。
-  `MappingsGeneratoruild.bat libs` で両方が `libs/` に入ります。詳しくは [MappingsGenerator/README.md](MappingsGenerator/README.md) を参照してください。
+  `MappingsGeneratoruild.bat libs` で両方が `libs/` に入ります。
+  引数を付けずに実行すると、日本語のメニューで処理（インストール済み UEFN から生成／最新 UEFN をダウンロードして生成など）と圧縮方式を選べます。詳しくは [MappingsGenerator/README.md](MappingsGenerator/README.md) を参照してください。
 
 `POST /dump`、`POST /dump/uefn`、`POST /dump/local` は削除しました。生成には `POST /api/v1/mappings/generate` を使用してください。
 従来のJSON入力、pak走査、マージ、プロセスID、オフセットのパラメーターは廃止しました。

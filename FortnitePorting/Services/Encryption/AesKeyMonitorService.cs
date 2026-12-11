@@ -22,6 +22,15 @@ public class AesKeyMonitorService : BackgroundService
     private readonly ILogger<AesKeyMonitorService> _logger;
     private readonly string _archiveKeysUrl;
     private static readonly HttpClient _httpClient = new();
+    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(5);
+    private static readonly SemaphoreSlim Wake = new(0, 1);
+
+    /// <summary>Runs the next check now instead of at the next tick (e.g. /aes/keys saw a key for an unmounted archive).</summary>
+    public static void RequestCheck()
+    {
+        try { Wake.Release(); }
+        catch (SemaphoreFullException) { } // a check is already requested
+    }
 
     public AesKeyMonitorService(IServiceProvider serviceProvider, ILogger<AesKeyMonitorService> logger)
     {
@@ -38,17 +47,25 @@ public class AesKeyMonitorService : BackgroundService
         await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
         _logger.LogInformation("AES Key Monitor Service is starting (GUID-based auto-mount).");
 
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
-        while (!stoppingToken.IsCancellationRequested && await timer.WaitForNextTickAsync(stoppingToken))
+        while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 await CheckForNewKeysAsync(stoppingToken);
             }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "An error occurred while checking for new AES keys.");
             }
+
+            // The check's own /aes/keys call requests a check while the keys it is about to mount are unmounted;
+            // drop that request, or it would run once more straight away.
+            Wake.Wait(0);
+            await Wake.WaitAsync(Interval, stoppingToken);
         }
     }
 
@@ -101,7 +118,7 @@ public class AesKeyMonitorService : BackgroundService
         }
         else
         {
-            _logger.LogInformation("No new AES keys to apply ({Required} GUID(s) still awaiting keys).", required.Count);
+            _logger.LogDebug("No new AES keys to apply ({Required} GUID(s) still awaiting keys).", required.Count);
         }
 
     }

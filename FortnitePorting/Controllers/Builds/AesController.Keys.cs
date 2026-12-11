@@ -61,11 +61,18 @@ public partial class AesController
                     Guid = guid,
                     Keychain = CreateKeychain(guid, entry.Key!),
                     FileCount = archive.FileCount,
-                    Size = CreateSize(archive.Length)
+                    Size = CreateSize(archive.Length),
+                    Mounted = !unloadedPaths.Contains(archive.Path)
                 };
             })
             .OrderBy(key => key.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
+
+        // A key that just appeared in the keychain: mount it now instead of at the monitor's next tick.
+        if (dynamicKeys.Any(key => !key.Mounted))
+        {
+            AesKeyMonitorService.RequestCheck();
+        }
 
         var unloaded = archiveKeys
             .Where(entry => entry.Key == null && unloadedPaths.Contains(entry.Archive.Path))
@@ -73,6 +80,7 @@ public partial class AesController
             {
                 Name = entry.Archive.Name,
                 Guid = FormatGuid(entry.Archive.EncryptionKeyGuid),
+                FileCount = ArchiveCatalog.CountFiles(entry.Archive),
                 Size = CreateSize(entry.Archive.Length)
             })
             .OrderBy(archive => archive.Name, StringComparer.OrdinalIgnoreCase)

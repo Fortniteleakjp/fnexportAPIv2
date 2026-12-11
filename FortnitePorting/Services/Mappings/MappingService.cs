@@ -9,9 +9,6 @@ namespace FortnitePorting.Services;
 /// </summary>
 public static class MappingService
 {
-    private const string PrimaryApiUrl = "https://api.fortniteapi.com/v1/mappings";
-    private const string FallbackApiUrl = "https://uedb.dev/svc/api/v1/fortnite/mappings";
-
     /// <summary>
     /// Downloads or verifies the mapping file. When <paramref name="forceDownload"/> is false and the
     /// latest mapping is already present locally, the download is skipped (used by the per-build
@@ -26,84 +23,43 @@ public static class MappingService
         var mappingsDir = Path.Combine(rootDir, "mappings");
         Directory.CreateDirectory(mappingsDir);
 
-        try
+        // A mapping already stored for this exact build (generated here from the UEFN DLLs, imported, or
+        // downloaded earlier) wins over asking anyone: the APIs may still serve another build's mapping.
+        var own = FindStoredMapping(mappingsDir, gameBuild);
+        if (own != null)
         {
-            Console.Write("Fetching mapping information...");
-            using var client = new HttpClient();
-            client.Timeout = TimeSpan.FromSeconds(30);
-
-            var response = client.GetStringAsync(PrimaryApiUrl).GetAwaiter().GetResult();
-            var mappings = JsonSerializer.Deserialize<List<MappingInfo>>(response);
-
-            if (mappings == null || mappings.Count == 0)
-            {
-                throw new Exception("Failed to retrieve mapping information");
-            }
-
-            var latestMapping = mappings.FirstOrDefault(m => BelongsToBuild(m.fileName, gameBuild)) ?? mappings[0];
-            var localPath = Path.Combine(mappingsDir, latestMapping.fileName);
-
-            Console.WriteLine($" ✓");
-            Console.WriteLine($"Latest mapping: {latestMapping.fileName}");
-
-            // The API still serves an older build's mapping; one made here for the current build wins.
-            if (!string.IsNullOrEmpty(gameBuild) && !BelongsToBuild(latestMapping.fileName, gameBuild))
-            {
-                var stored = FindStoredMapping(mappingsDir, gameBuild);
-                if (stored != null)
-                {
-                    Console.WriteLine($"Using the stored mapping for {gameBuild}: {Path.GetFileName(stored)}");
-                    return stored;
-                }
-            }
-
-            // On a retry poll, if we already have the latest mapping by name, don't re-download it.
-            if (!forceDownload && File.Exists(localPath))
-            {
-                Console.WriteLine($"Latest mapping already present (skipping download): {localPath}");
-                return localPath;
-            }
-
-            Console.Write($"Downloading mapping file ({latestMapping.size / 1024 / 1024:F1} MB)...");
-            var mappingData = client.GetByteArrayAsync(latestMapping.url).GetAwaiter().GetResult();
-            File.WriteAllBytes(localPath, mappingData);
-            Console.WriteLine($" ✓");
-            Console.WriteLine($"Saved the latest mapping file: {localPath}");
-            return localPath;
+            Console.WriteLine($"Using the stored mapping for {gameBuild}: {Path.GetFileName(own)}");
+            return own;
         }
-        catch (Exception ex)
+
+        // External mapping APIs are not used. Until the mapping generated here from the build's UEFN DLLs
+        // (WineMappingGenerator) is ready, the newest stored mapping stands in; the provider switches over
+        // when the generated one is written.
+        var newest = new DirectoryInfo(mappingsDir).GetFiles("*.usmap")
+            .OrderByDescending(f => f.LastWriteTimeUtc)
+            .FirstOrDefault()?.FullName;
+        if (newest != null)
         {
-            Console.WriteLine($" ✗");
-            Console.WriteLine($"Mapping retrieval error: {ex.Message}");
-
-            // Fallback 1: use the ZStandard mapping from the UEdb API
-            try
-            {
-                Console.Write("Falling back to the UEdb (ZStandard) mapping...");
-                var fallbackPath = DownloadUedbZstandardMapping(mappingsDir);
-                Console.WriteLine(" ✓");
-                Console.WriteLine($"Saved the UEdb mapping file: {fallbackPath}");
-                return fallbackPath;
-            }
-            catch (Exception fallbackEx)
-            {
-                Console.WriteLine(" ✗");
-                Console.WriteLine($"UEdb fallback failed: {fallbackEx.Message}");
-            }
-
-            // Fallback 2: look for an existing local file, the current build's first, else the newest
-            var existingPath = FindStoredMapping(mappingsDir, gameBuild)
-                               ?? new DirectoryInfo(mappingsDir).GetFiles("*.usmap")
-                                   .OrderByDescending(f => f.LastWriteTimeUtc)
-                                   .FirstOrDefault()?.FullName;
-            if (existingPath != null)
-            {
-                Console.WriteLine($"Fallback: using the existing mapping {Path.GetFileName(existingPath)}");
-                return existingPath;
-            }
-
-            throw new Exception("Failed to retrieve the mapping file, and no fallback was found", ex);
+            Console.WriteLine($"No mapping for {gameBuild} yet; using the newest stored one ({Path.GetFileName(newest)}) until it is generated.");
+            return newest;
         }
+
+        throw new Exception("No stored mapping exists yet; it is generated from the UEFN build in the background.");
+    }
+
+    /// <summary>
+    /// The build name as a file name: "++Fortnite+Release-42.00-CL-56878558-Windows" stays as it is (characters
+    /// a file name cannot hold become '_'). The name mappings are stored under, as other mapping APIs do.
+    /// </summary>
+    public static string? FullBuildName(string? build)
+    {
+        if (string.IsNullOrWhiteSpace(build)) return null;
+        var name = build.Trim();
+        foreach (var invalid in Path.GetInvalidFileNameChars())
+        {
+            name = name.Replace(invalid, '_');
+        }
+        return name;
     }
 
     /// <summary>
@@ -157,37 +113,4 @@ public static class MappingService
     private static bool StartsWithToken(string value, string prefix)
         => value.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
            && (value.Length == prefix.Length || !char.IsDigit(value[prefix.Length]));
-
-    private static string DownloadUedbZstandardMapping(string mappingsDir)
-    {
-        using var client = new HttpClient();
-        client.Timeout = TimeSpan.FromSeconds(30);
-
-        var response = client.GetStringAsync(FallbackApiUrl).GetAwaiter().GetResult();
-        using var doc = JsonDocument.Parse(response);
-
-        if (!doc.RootElement.TryGetProperty("mappings", out var mappingsElement) ||
-            !mappingsElement.TryGetProperty("ZStandard", out var zstdElement))
-        {
-            throw new Exception("The UEdb response does not contain a ZStandard mapping");
-        }
-
-        var zstdUrl = zstdElement.GetString();
-        if (string.IsNullOrWhiteSpace(zstdUrl))
-        {
-            throw new Exception("The UEdb ZStandard URL is empty");
-        }
-
-        var uri = new Uri(zstdUrl);
-        var fileName = Path.GetFileName(Uri.UnescapeDataString(uri.LocalPath));
-        if (string.IsNullOrWhiteSpace(fileName))
-        {
-            fileName = "fallback_zstandard.usmap";
-        }
-
-        var localPath = Path.Combine(mappingsDir, fileName);
-        var mappingData = client.GetByteArrayAsync(zstdUrl).GetAwaiter().GetResult();
-        File.WriteAllBytes(localPath, mappingData);
-        return localPath;
-    }
 }

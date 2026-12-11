@@ -7,24 +7,16 @@ namespace CUE4Parse.UE4.Objects.PhysicsEngine;
 [StructFallback]
 public class FKShapeElem
 {
-    public float RestOffset;
-    public FName Name;
-    public bool bContributeToMass;
-    public ECollisionEnabled CollisionEnabled;
-    
+    public readonly float RestOffset;
+    public readonly FName Name;
+    public readonly bool bContributeToMass = true;
+    public readonly ECollisionEnabled CollisionEnabled = ECollisionEnabled.QueryAndPhysics;
+
     public FKShapeElem(FStructFallback fallback)
     {
         RestOffset = fallback.GetOrDefault<float>(nameof(RestOffset));
         Name = fallback.GetOrDefault<FName>(nameof(Name));
-        bContributeToMass = fallback.GetOrDefault<bool>(nameof(bContributeToMass));
-        CollisionEnabled = fallback.GetOrDefault<ECollisionEnabled>(nameof(CollisionEnabled));
+        bContributeToMass = fallback.GetOrDefault(nameof(bContributeToMass), bContributeToMass);
+        CollisionEnabled = fallback.GetOrDefault(nameof(CollisionEnabled), CollisionEnabled);
     }
-}
-
-public enum ECollisionEnabled
-{
-    NoCollision,
-    QueryOnly,
-    PhysicsOnly,
-    QueryAndPhysics,
 }

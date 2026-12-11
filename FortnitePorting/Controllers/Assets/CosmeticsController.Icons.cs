@@ -83,14 +83,14 @@ namespace FortnitePorting.Controllers
                     continue;
                 }
 
-                var decoded = texture.Decode();
+                var decoded = texture.Decode(PngExport.Options);
                 if (decoded == null)
                 {
                     _logger.LogWarning("Could not decode the texture {Texture} for cosmetic {Id}", candidate, id);
                     continue;
                 }
 
-                var png = decoded.Encode(ETextureFormat.Png, false, out _);
+                var png = decoded.Encode(PngExport.Options, out _);
                 var result = new CachedIcon(png, candidate, texture.Name);
                 _cache.Set(cacheKey, result, TimeSpan.FromMinutes(30));
                 return SendIcon(result);
@@ -219,6 +219,51 @@ namespace FortnitePorting.Controllers
             }
         }
 
+        /// <summary>Loads the texture whose package name matches the reference, wherever it is mounted.</summary>
+        private bool TryLoadTextureByName(string assetPath, out UTexture2D? texture)
+        {
+            texture = null;
+            var package = assetPath;
+            var dot = package.LastIndexOf('.');
+            var slash = package.LastIndexOf('/');
+            if (dot > slash) package = package[..dot];
+            var name = slash >= 0 ? package[(slash + 1)..] : package;
+            if (name.Length == 0) return false;
+
+            // "/BRCosmetics/UI/..." -> "BRCosmetics": the mount the reference was written against.
+            var trimmed = assetPath.TrimStart('/');
+            var root = trimmed.Contains('/') ? trimmed[..trimmed.IndexOf('/')] : string.Empty;
+
+            var candidates = FileIndex.For(_provider).PathsWithStem(name, ".uasset");
+            if (candidates.Count == 0) return false;
+
+            var ordered = candidates
+                .OrderByDescending(p => root.Length > 0 && p.Contains("/" + root + "/", StringComparison.OrdinalIgnoreCase))
+                .ThenBy(p => p.Length);
+
+            foreach (var path in ordered.Take(4))
+            {
+                if (!FileIndex.For(_provider).TryGetFile(path, out var gameFile)) continue;
+                try
+                {
+                    texture = _provider.LoadPackage(gameFile).GetExports().OfType<UTexture2D>().FirstOrDefault();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Skipping {Path} while looking for the texture {Name}", path, name);
+                    texture = null;
+                }
+
+                if (texture != null)
+                {
+                    _logger.LogInformation("Icon {Reference} resolved by name to {Path}", assetPath, path);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// Loads a texture from either an object path (/Game/...T_Foo.T_Foo, as icons are stored) or a
         /// virtual file path (as the OfferCatalog index holds them).
@@ -250,6 +295,11 @@ namespace FortnitePorting.Controllers
                     texture = fallbackTexture;
                     return true;
                 }
+
+                // The reference can point at a folder the texture no longer lives in (moved to another
+                // season folder or plugin while the cosmetic kept the old path). Look the texture up by
+                // its name and prefer a copy in the same plugin as the reference.
+                if (TryLoadTextureByName(assetPath, out texture)) return true;
             }
             catch (Exception ex)
             {

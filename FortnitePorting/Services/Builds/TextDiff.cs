@@ -46,7 +46,6 @@ public sealed class LineDiffResult
         sb.Append("+++ ").AppendLine(newLabel);
         foreach (var hunk in Hunks)
         {
-            sb.AppendLine(hunk.Header);
             foreach (var line in hunk.Lines)
             {
                 sb.AppendLine(line);
@@ -60,25 +59,30 @@ public sealed class LineDiffResult
 /// <summary>
 /// Line-level diffing used by the changelist endpoints.
 /// <para>
-/// The matching itself is a plain LCS over line hashes. That is O(n·m) in the worst case, so the two
-/// cheap reductions a real diff tool also makes are applied first: identical head/tail lines are
-/// trimmed off, and inputs that are still too large after trimming fall back to a coarse
-/// "everything replaced" hunk rather than allocating a multi-gigabyte matrix.
+/// Myers' linear-space algorithm, the one <c>git diff</c> uses: its cost follows the number of changed
+/// lines rather than the product of the two file lengths, so an asset export of 140,000 lines with a few
+/// thousand changes is aligned in a fraction of a second. Like git, it settles for a good split instead of
+/// the best one when a region differs a lot, which may list a few more lines than strictly necessary but
+/// never a wrong one. The total work is capped as well; a region reached after that is reported as replaced
+/// wholesale, and the result is marked truncated.
 /// </para>
 /// </summary>
 public static class TextDiff
 {
-    /// <summary>Largest trimmed line count either side may have before the LCS is abandoned.</summary>
-    private const int MaxLcsLines = 6000;
+    /// <summary>Comparison steps one diff may take (a few seconds) before the rest is reported wholesale.</summary>
+    private const long MaxSteps = 2_000_000_000;
 
-    public static LineDiffResult Compute(string oldText, string newText, int contextLines = 3, int maxHunks = 500)
+    /// <summary>Edits searched from each end of a region before its best split so far is taken.</summary>
+    private const int MaxEditsPerSplit = 2048;
+
+    public static LineDiffResult Compute(string oldText, string newText, int contextLines = 3, int maxHunks = 20_000)
     {
         var oldLines = SplitLines(oldText);
         var newLines = SplitLines(newText);
         return Compute(oldLines, newLines, contextLines, maxHunks);
     }
 
-    public static LineDiffResult Compute(string[] oldLines, string[] newLines, int contextLines = 3, int maxHunks = 500)
+    public static LineDiffResult Compute(string[] oldLines, string[] newLines, int contextLines = 3, int maxHunks = 20_000)
     {
         var result = new LineDiffResult
         {
@@ -110,20 +114,8 @@ public static class TextDiff
             return result; // identical
         }
 
-        List<(char Op, string Line)> script;
-        if ((long)oldMid.Length * newMid.Length > (long)MaxLcsLines * MaxLcsLines)
-        {
-            // Too different to align line by line in reasonable time/memory: report the changed
-            // region wholesale instead of pretending to a precision we did not compute.
-            result.Truncated = true;
-            script = [];
-            script.AddRange(oldMid.Select(l => ('-', l)));
-            script.AddRange(newMid.Select(l => ('+', l)));
-        }
-        else
-        {
-            script = BuildScript(oldMid, newMid);
-        }
+        var script = BuildScript(oldMid, newMid, out var gaveUp);
+        result.Truncated = gaveUp;
 
         result.AddedLines = script.Count(x => x.Op == '+');
         result.RemovedLines = script.Count(x => x.Op == '-');
@@ -155,58 +147,223 @@ public static class TextDiff
     public static string[] SplitLines(string text)
         => text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
 
-    /// <summary>Classic LCS backtrack producing a ' '/'-'/'+' edit script.</summary>
-    private static List<(char Op, string Line)> BuildScript(string[] a, string[] b)
+    /// <summary>Aligns the two texts and returns the ' '/'-'/'+' edit script, removals before additions.</summary>
+    private static List<(char Op, string Line)> BuildScript(string[] a, string[] b, out bool gaveUp)
     {
-        var n = a.Length;
-        var m = b.Length;
+        // Lines are compared many times over, so equal lines get equal numbers first.
+        var ids = new Dictionary<string, int>(StringComparer.Ordinal);
+        var aligner = new Aligner(Number(a, ids), Number(b, ids));
+        aligner.Align(0, a.Length, 0, b.Length);
+        gaveUp = aligner.GaveUp;
 
-        // lcs[i, j] = length of the longest common subsequence of a[i..] and b[j..].
-        var lcs = new ushort[n + 1, m + 1];
-        for (var i = n - 1; i >= 0; i--)
+        var script = new List<(char, string)>(Math.Max(a.Length, b.Length));
+        int x = 0, y = 0;
+        while (x < a.Length || y < b.Length)
         {
-            for (var j = m - 1; j >= 0; j--)
+            if (x < a.Length && aligner.Removed[x])
             {
-                lcs[i, j] = a[i] == b[j]
-                    ? (ushort)(lcs[i + 1, j + 1] + 1)
-                    : Math.Max(lcs[i + 1, j], lcs[i, j + 1]);
+                script.Add(('-', a[x++]));
             }
-        }
-
-        var script = new List<(char, string)>(n + m);
-        var x = 0;
-        var y = 0;
-        while (x < n && y < m)
-        {
-            if (a[x] == b[y])
+            else if (y < b.Length && aligner.Added[y])
             {
-                script.Add((' ', a[x]));
-                x++;
-                y++;
-            }
-            else if (lcs[x + 1, y] >= lcs[x, y + 1])
-            {
-                script.Add(('-', a[x]));
-                x++;
+                script.Add(('+', b[y++]));
             }
             else
             {
-                script.Add(('+', b[y]));
+                script.Add((' ', a[x++]));
                 y++;
             }
         }
 
-        while (x < n)
-        {
-            script.Add(('-', a[x++]));
-        }
-
-        while (y < m)
-        {
-            script.Add(('+', b[y++]));
-        }
-
         return script;
+    }
+
+    private static int[] Number(string[] lines, Dictionary<string, int> ids)
+    {
+        var numbers = new int[lines.Length];
+        for (var i = 0; i < lines.Length; i++)
+        {
+            if (!ids.TryGetValue(lines[i], out var id))
+            {
+                ids[lines[i]] = id = ids.Count;
+            }
+
+            numbers[i] = id;
+        }
+
+        return numbers;
+    }
+
+    /// <summary>Myers' divide-and-conquer diff: find the middle of a shortest edit path, split there, repeat.</summary>
+    private sealed class Aligner(int[] a, int[] b)
+    {
+        public readonly bool[] Removed = new bool[a.Length];
+        public readonly bool[] Added = new bool[b.Length];
+        public bool GaveUp;
+
+        // Furthest x reached on each diagonal, searching from the start and from the end.
+        private readonly int[] _forward = new int[a.Length + b.Length + 3];
+        private readonly int[] _backward = new int[a.Length + b.Length + 3];
+        private long _steps;
+
+        public void Align(int aFrom, int aTo, int bFrom, int bTo)
+        {
+            while (true)
+            {
+                while (aFrom < aTo && bFrom < bTo && a[aFrom] == b[bFrom])
+                {
+                    aFrom++;
+                    bFrom++;
+                }
+
+                while (aFrom < aTo && bFrom < bTo && a[aTo - 1] == b[bTo - 1])
+                {
+                    aTo--;
+                    bTo--;
+                }
+
+                if (aFrom == aTo || bFrom == bTo)
+                {
+                    break;
+                }
+
+                if (!TrySplit(aFrom, aTo, bFrom, bTo, out var x, out var y))
+                {
+                    GaveUp = true;
+                    break;
+                }
+
+                // Recurse into the smaller half and loop on the other, so the stack stays shallow.
+                if (x - aFrom + (y - bFrom) < aTo - x + (bTo - y))
+                {
+                    Align(aFrom, x, bFrom, y);
+                    aFrom = x;
+                    bFrom = y;
+                }
+                else
+                {
+                    Align(x, aTo, y, bTo);
+                    aTo = x;
+                    bTo = y;
+                }
+            }
+
+            Array.Fill(Removed, true, aFrom, aTo - aFrom);
+            Array.Fill(Added, true, bFrom, bTo - bFrom);
+        }
+
+        /// <summary>
+        /// Finds a point on a shortest (or, past <see cref="MaxEditsPerSplit"/>, a short) edit path inside the region. Both ends of the region
+        /// differ and neither side is empty (the caller trimmed it). False once the work limit is reached.
+        /// </summary>
+        private bool TrySplit(int aFrom, int aTo, int bFrom, int bTo, out int splitX, out int splitY)
+        {
+            // Diagonals are numbered x - y; the arrays are shifted so the lowest one lands on index 1.
+            var shift = b.Length + 1;
+            int lowest = aFrom - bTo, highest = aTo - bFrom;
+            int forwardStart = aFrom - bFrom, backwardStart = aTo - bTo;
+            var odd = ((forwardStart - backwardStart) & 1) != 0;
+            int forwardLow = forwardStart, forwardHigh = forwardStart;
+            int backwardLow = backwardStart, backwardHigh = backwardStart;
+            _forward[shift + forwardStart] = aFrom;
+            _backward[shift + backwardStart] = aTo;
+
+            for (var edits = 1; ; edits++)
+            {
+                // One more edit from the start. The sentinels keep a diagonal outside the searched band
+                // from ever being the better neighbour.
+                if (forwardLow > lowest) _forward[shift + --forwardLow - 1] = -1;
+                else forwardLow++;
+                if (forwardHigh < highest) _forward[shift + ++forwardHigh + 1] = -1;
+                else forwardHigh--;
+
+                for (var k = forwardHigh; k >= forwardLow; k -= 2)
+                {
+                    var below = _forward[shift + k - 1];
+                    var above = _forward[shift + k + 1];
+                    var x = below >= above ? below + 1 : above;
+                    var y = x - k;
+                    while (x < aTo && y < bTo && a[x] == b[y])
+                    {
+                        x++;
+                        y++;
+                        _steps++;
+                    }
+
+                    _forward[shift + k] = x;
+                    if (odd && k >= backwardLow && k <= backwardHigh && _backward[shift + k] <= x)
+                    {
+                        (splitX, splitY) = (x, y);
+                        return true;
+                    }
+                }
+
+                // One more edit from the end.
+                if (backwardLow > lowest) _backward[shift + --backwardLow - 1] = int.MaxValue;
+                else backwardLow++;
+                if (backwardHigh < highest) _backward[shift + ++backwardHigh + 1] = int.MaxValue;
+                else backwardHigh--;
+
+                for (var k = backwardHigh; k >= backwardLow; k -= 2)
+                {
+                    var below = _backward[shift + k - 1];
+                    var above = _backward[shift + k + 1];
+                    var x = below < above ? below : above - 1;
+                    var y = x - k;
+                    while (x > aFrom && y > bFrom && a[x - 1] == b[y - 1])
+                    {
+                        x--;
+                        y--;
+                        _steps++;
+                    }
+
+                    _backward[shift + k] = x;
+                    if (!odd && k >= forwardLow && k <= forwardHigh && x <= _forward[shift + k])
+                    {
+                        (splitX, splitY) = (x, y);
+                        return true;
+                    }
+                }
+
+                if (edits >= MaxEditsPerSplit)
+                {
+                    (splitX, splitY) = FurthestPoint(aFrom, aTo, bFrom, bTo, shift, forwardLow, forwardHigh, backwardLow, backwardHigh);
+                    return true;
+                }
+
+                _steps += forwardHigh - forwardLow + (backwardHigh - backwardLow) + 2;
+                if (_steps > MaxSteps)
+                {
+                    splitX = splitY = 0;
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>The point that got furthest through the region, from whichever end did better.</summary>
+        private (int X, int Y) FurthestPoint(int aFrom, int aTo, int bFrom, int bTo, int shift,
+            int forwardLow, int forwardHigh, int backwardLow, int backwardHigh)
+        {
+            (int X, int Y) forward = (aFrom, bFrom), backward = (aTo, bTo);
+            for (var k = forwardLow; k <= forwardHigh; k += 2)
+            {
+                // A path may have run past the edge of the region; the nearest point inside it still counts.
+                var x = Math.Min(_forward[shift + k], aTo);
+                var y = x - k;
+                if (y > bTo) (x, y) = (bTo + k, bTo);
+                if (x >= aFrom && y >= bFrom && x + y > forward.X + forward.Y) forward = (x, y);
+            }
+
+            for (var k = backwardLow; k <= backwardHigh; k += 2)
+            {
+                var x = Math.Max(_backward[shift + k], aFrom);
+                var y = x - k;
+                if (y < bFrom) (x, y) = (bFrom + k, bFrom);
+                if (x <= aTo && y <= bTo && x + y < backward.X + backward.Y) backward = (x, y);
+            }
+
+            return forward.X - aFrom + (forward.Y - bFrom) >= aTo - backward.X + (bTo - backward.Y) ? forward : backward;
+        }
     }
 
     /// <summary>Groups an edit script into unified-diff hunks with the requested context.</summary>

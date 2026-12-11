@@ -135,7 +135,7 @@ docker run -p 3849:3849 \
 | `SKIP_MAPPING` | `false` | Fully skip loading the `.usmap` mappings (lower memory; some assets won't deserialize). |
 | `LOAD_ALL_VFS` | `false` | Mount every VFS file instead of a curated subset. |
 | `SEARCH_THREADS` | (CPU count) | Content-search scan parallelism. Defaults to the logical CPU count (use every core). |
-| `CONTENT_CACHE_MB` | `unlimited` | Cache decompressed bytes read during content search. Unlimited by default until the mounted PAK state changes; set `0` to disable or a positive value to impose an MB limit. |
+| `CONTENT_CACHE_MB` | a quarter of the heap limit | Budget in MB for decompressed bytes cached by content search. `0` disables it, `unlimited` removes the budget. Whatever the setting, it stops growing above 65% heap use and is dropped above 75%. |
 | `SEARCH_CONTENT_CACHE_MINUTES` | `1440` (24h) | Sliding lifetime, in minutes, of a cached content-search response (`/api/v1/search?target=content`). `0` disables the cache. |
 | `SEARCH_PATH_CACHE_MINUTES` | `1440` (24h) | Sliding lifetime, in minutes, of a cached path-search response (`/api/v1/search`). `0` disables the cache. |
 | `SEARCH_CACHE_MAX_MINUTES` | `10080` (7d) | Absolute ceiling on a cached search response, so a repeatedly hit query cannot pin its memory indefinitely. |
@@ -636,6 +636,22 @@ Generation accepts `dir`, `compression` (`zstd` by default; also `brotli`, `oodl
 The output name uses BranchName and Changelist from the installed `.version` file, with `_zs`, `_br` or `_oo` for compression.
 `load=true` applies the generated and verified mapping to the current provider and clears derived caches, including when UEFN and the mounted game have different build numbers or changelists. Downloads report `X-Usmap-Loaded: true`; `download=false` reports `loaded: true` in JSON.
 
+#### Automatic generation on Linux and the editor mapping
+
+On Linux the mapping of a mounted build is generated automatically from the UEFN DLLs of the same release under wine
+(`MAPPINGS_GENERATOR_DIR`, default `/opt/mapgen`, holds the generator and the wine prefix; `MAPPINGS_GENERATOR=false` turns it off).
+The game mapping is saved as `mappings/<build>_zs.usmap`, and a second mapping that keeps the editor-only properties
+(the generator's `--include-editor-only`) is made from the same DLLs and saved as `mappings/editor/<build>_zs.usmap`.
+
+- UEFN optional segments (`.o.uasset`) are saved with their editor-only properties and lack `PKG_FilterEditorOnly` in their
+  package flags. Those parts are read with the editor mapping, everything else with the game mapping. With the game mapping
+  alone their property indices are off, and values such as those of Niagara curves (`NiagaraDataInterfaceCurve`, ...) are misread.
+- The editor mapping lives in a subfolder, so it is not listed by `/api/v1/mappings` and never becomes the default mapping.
+- A build without an editor mapping reads its optional segments with the game mapping, as before. A build whose generation
+  failed is not tried again for 6 hours.
+- Generations run one build at a time (the DLLs go to a per-build work folder that is removed afterwards). A build that already
+  has its game mapping still gets the editor one. `MAPPINGS_GENERATOR_EDITOR=false` stops making and loading the editor mapping.
+
 #### Filling in DataTable row structs (`inferRowStructs`)
 
 UEFN's DLLs don't contain the game feature plugins that are only compiled into the game client
@@ -658,7 +674,8 @@ option (a struct the DLLs have wins). Scanning and guessing take about 30 second
 - With a generator built before `--extra`, the mapping without them is returned and `rowStructs.error`/`X-Usmap-Inferred-Error` says why.
 - Run on its own (without the API), `UEFNStaticMappingsGenerator.exe` has the `RowStructInferrer.exe` next to it guess the same
   row structs from the installed game and adds them to its output (`--no-infer` turns it off).
-  `MappingsGeneratoruild.bat libs` puts both into `libs/`. See [MappingsGenerator/README.md](MappingsGenerator/README.md).
+  `MappingsGeneratoruild.bat libs` puts both into `libs/`.
+  Run without arguments, it opens a Japanese menu to pick what to do (generate from the installed UEFN, download the latest UEFN and generate, ...) and the compression. See [MappingsGenerator/README.md](MappingsGenerator/README.md).
 
 `POST /dump`, `POST /dump/uefn` and `POST /dump/local` have been removed. Use `POST /api/v1/mappings/generate` to generate mappings.
 The old JSON, pak scan, merge, process ID and offset parameters have been removed.

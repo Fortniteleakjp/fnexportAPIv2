@@ -287,8 +287,29 @@ public sealed partial class ChangesController : ControllerBase
 
         using var newBuild = toLease!;
 
-        var oldText = VersionedAssetReader.ReadAsDiffableText(oldBuild.Provider, path, out var oldKind, out var oldError);
-        var newText = VersionedAssetReader.ReadAsDiffableText(newBuild.Provider, path, out var newKind, out var newError);
+        string? oldText, newText, oldError, newError;
+        string oldKind, newKind;
+        LineDiffResult? result = null;
+        context = Math.Clamp(context, 0, 20);
+        try
+        {
+            oldText = VersionedAssetReader.ReadAsDiffableText(oldBuild.Provider, path, out oldKind, out oldError);
+            newText = VersionedAssetReader.ReadAsDiffableText(newBuild.Provider, path, out newKind, out newError);
+            if (oldText != null && newText != null)
+            {
+                result = TextDiff.Compute(oldText, newText, context);
+            }
+        }
+        catch (OutOfMemoryException)
+        {
+            Response.Headers.RetryAfter = "30";
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new ProblemDetails
+            {
+                Title = "サーバーのメモリが一時的に不足しています",
+                Detail = "The server is short of memory right now; retry shortly.",
+                Status = StatusCodes.Status503ServiceUnavailable
+            });
+        }
 
         if (oldKind == "missing" && newKind == "missing")
         {
@@ -318,7 +339,7 @@ public sealed partial class ChangesController : ControllerBase
 
         // Neither side rendered as text: fall back to describing the binary difference honestly
         // rather than inventing line numbers for content that has no lines.
-        if (oldText == null || newText == null)
+        if (result == null)
         {
             var oldSide = BuildDiffService.ReadSide(oldBuild.Provider, path);
             var newSide = BuildDiffService.ReadSide(newBuild.Provider, path);
@@ -340,15 +361,12 @@ public sealed partial class ChangesController : ControllerBase
                 to = toBuild,
                 path,
                 change = "binary",
-                message = "This file is not text and its package could not be exported, so it is reported as a byte-level difference.",
+                message = "This file has no text form that can be compared line by line, so it is reported as a byte-level difference.",
                 oldError,
                 newError,
                 difference = BuildDiffService.DescribeBinaryDifference(oldSide.Bytes, newSide.Bytes)
             });
         }
-
-        context = Math.Clamp(context, 0, 20);
-        var result = TextDiff.Compute(oldText, newText, context);
 
         if (string.Equals(format, "patch", StringComparison.OrdinalIgnoreCase))
         {

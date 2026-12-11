@@ -51,6 +51,11 @@ namespace FortnitePorting.Controllers
         // An empty string is used as the cached value for a file that has no serializable exports.
         private static readonly ConcurrentDictionary<string, string> AssetJsonCache = new(StringComparer.OrdinalIgnoreCase);
         private static long _bytesCacheUsed;
+        // Bytes (UTF-16) held by AssetJsonCache, bounded by AssetJsonCacheBudget.
+        private static long _assetJsonCacheUsed;
+        private static readonly long AssetJsonCacheBudget = ResolveAssetJsonCacheBudget();
+        // How many matches of one content search get snippets; the rest are returned path-only.
+        private static readonly int SnippetResultLimit = ResolveSnippetResultLimit();
         private static int _bytesCacheFileCount = -1;
         private static readonly long ContentCacheBudget = ResolveCacheBudget();
         private static readonly bool ContentCacheEnabled = ContentCacheBudget > 0;
@@ -78,18 +83,16 @@ namespace FortnitePorting.Controllers
 
         // Cap regex evaluation per candidate so a single pathological match cannot dominate.
         private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
-        // Overall wall-clock budget for a single path scan, so a slow query can't run for minutes.
-        private static readonly TimeSpan ScanTimeBudget = TimeSpan.FromSeconds(8);
-        // Hard cap on collected matches before paging — bounds memory/CPU for very broad queries.
-        private const int MaxCollectedMatches = 200_000;
+        // Overall wall-clock budget for a single path scan. It is the last stop for a pathological
+        // query (a regex over millions of paths), not a result limit: a scan of the whole build takes
+        // seconds, so a budget this generous leaves an ordinary broad query complete rather than
+        // reporting it truncated when the machine happens to be busy.
+        private static readonly TimeSpan ScanTimeBudget = TimeSpan.FromSeconds(120);
         // Cap on the candidate set gathered (and sorted) by the content search. Set above the total
         // file count so an exhaustive scan is never silently capped.
         private const int MaxContentCandidates = 3_000_000;
         // Reject overly long regex/wildcard patterns (compilation cost is attacker-amplifiable).
         private const int MaxPatternLength = 1000;
-        // Check cancellation / the time budget every this many keys during the path scan.
-        private const int ScanCheckInterval = 50_000;
-
         // Extensions that belong to the same logical cooked asset (used by dedupe).
         private static readonly string[] CookedExtensions =
         {
@@ -132,12 +135,12 @@ namespace FortnitePorting.Controllers
         /// <param name="dir">Restrict to paths under this directory (e.g. FortniteGame/Content/Athena).</param>
         /// <param name="dedupe">Collapse cooked-asset duplicates (.uasset/.uexp/.ubulk, etc.) into one (default false).</param>
         /// <param name="page">The page number (1-based).</param>
-        /// <param name="pageSize">The number of items per page (maximum 10000).</param>
+        /// <param name="pageSize">The number of items per page (default 0 = every match in one response).</param>
         /// <returns>The matching files (path / name / ext) and the total count.</returns>
         /// <param name="target">path for path matching, or content for full-text content search.</param>
         /// <param name="pathContains">Additional path-fragment filter for content candidates.</param>
         /// <param name="maxScan">Maximum candidates scanned during content search.</param>
-        /// <param name="maxResults">Maximum files returned by content search.</param>
+        /// <param name="maxResults">Maximum files returned by content search (default 0 = every match).</param>
         /// <param name="snippetsPerFile">Maximum snippets per matching content file.</param>
         [HttpGet]
         public IActionResult Search(
@@ -149,12 +152,12 @@ namespace FortnitePorting.Controllers
             [FromQuery] string? dir = null,
             [FromQuery] bool dedupe = false,
             [FromQuery] int page = 1,
-            [FromQuery] int pageSize = 100,
+            [FromQuery] int pageSize = 0,
             CancellationToken cancellationToken = default,
             [FromQuery] string target = "path",
             [FromQuery] string? pathContains = null,
             [FromQuery] int maxScan = 3_000_000,
-            [FromQuery] int maxResults = 50,
+            [FromQuery] int maxResults = 0,
             [FromQuery] int snippetsPerFile = 3)
         {
             target = (target ?? "path").Trim().ToLowerInvariant();
@@ -167,7 +170,7 @@ namespace FortnitePorting.Controllers
             }
 
             if (page < 1) page = 1;
-            pageSize = Math.Clamp(pageSize, 1, 10000);
+            if (pageSize < 0) pageSize = 0;   // 0 = no page limit: every match in one response
 
             mode = (mode ?? "contains").Trim().ToLowerInvariant();
             field = (field ?? "path").Trim().ToLowerInvariant();
@@ -219,79 +222,38 @@ namespace FortnitePorting.Controllers
 
             _logger.LogInformation("Path search cache miss: {Query}", needle);
 
-            var matches = new List<string>();
-            var truncated = false;
-            // Set only when the wall-clock budget stopped the scan. Unlike the match cap, that
-            // outcome depends on machine load rather than the query, so such a result must not be
-            // cached for the long lifetime a complete one gets.
-            var timedOut = false;
             var stopwatch = Stopwatch.StartNew();
-            long seen = 0;
 
             // A prefix (and its special case, an exact path) is itself a range of the sorted index, so
             // such a query is answered by a binary search instead of a scan. The matcher still runs, so
             // a case-sensitive query still rejects what only matches case-insensitively.
             var pathPrefix = field == "path" && (mode == "prefix" || mode == "exact") ? needle : null;
 
-            // The index applies both filters without touching the rest of the build: the directory is a
-            // contiguous range of the sorted paths, and each extension is a precomputed bucket. What is
-            // left is matched against spans over the path strings, so the scan allocates nothing.
             var index = FileIndex.For(_provider);
-            foreach (var i in index.Enumerate(dirPrefix, hasExtFilter ? extensions : null, pathPrefix))
-            {
-                if (++seen % ScanCheckInterval == 0)
-                {
-                    if (cancellationToken.IsCancellationRequested || stopwatch.Elapsed > ScanTimeBudget)
-                    {
-                        truncated = true;
-                        timedOut = true;
-                        break;
-                    }
-                }
+            // timedOut is set only when the wall-clock budget stopped the scan. Unlike a match cap, that
+            // outcome depends on machine load rather than the query, so such a result must not be cached
+            // for the long lifetime a complete one gets.
+            var ids = ScanPaths(index, dirPrefix, hasExtFilter ? extensions : null, pathPrefix, field, matcher,
+                stopwatch, cancellationToken, out var timedOut);
+            var truncated = timedOut;
 
-                var matched = field switch
-                {
-                    "name" => matcher(index.NameAt(i)),
-                    "stem" => matcher(index.StemAt(i)),
-                    _ => matcher(index.PathAt(i))
-                };
+            // The ids come back in path order, so this is the sorted match list. No cap on its length: a
+            // broad query returns every match and paging slices it. It holds references to the index's own
+            // strings, so even a match on the whole build costs one array of references.
+            var matches = new List<string>(ids.Length);
+            foreach (var id in ids) matches.Add(index.PathAt(id));
 
-                if (matched)
-                {
-                    matches.Add(index.PathAt(i));
-                    if (matches.Count >= MaxCollectedMatches)
-                    {
-                        truncated = true;
-                        break;
-                    }
-                }
-            }
-
-            // The index holds each virtual path once, so only the ordering is left to do (a bucketed
-            // scan yields one extension after another).
-            IEnumerable<string> ordered = matches.OrderBy(k => k, StringComparer.OrdinalIgnoreCase);
-
-            if (dedupe)
-            {
-                // Collapse the cooked variants of one asset (e.g. Foo.uasset + Foo.uexp + Foo.ubulk)
-                // into a single representative entry, preferring the canonical primary file
-                // (.uasset/.umap) over side files (.uexp/.ubulk/.uptnl).
-                ordered = ordered
-                    .GroupBy(RemoveCookedExtension, StringComparer.OrdinalIgnoreCase)
-                    .Select(g => g.OrderBy(CanonicalRank).ThenBy(x => x.Length).First())
-                    .OrderBy(k => k, StringComparer.OrdinalIgnoreCase);
-            }
-
-            var orderedList = ordered.ToList();
+            // Collapse the cooked variants of one asset (e.g. Foo.uasset + Foo.uexp + Foo.ubulk) into a
+            // single representative entry, preferring the canonical primary file (.uasset/.umap) over
+            // side files (.uexp/.ubulk/.uptnl).
+            var orderedList = dedupe ? DedupeSorted(matches) : matches;
             var total = orderedList.Count;
+            if (pageSize == 0) pageSize = Math.Max(total, 1);
             var totalPages = (int)Math.Ceiling(total / (double)pageSize);
+            // The path is the whole result: the file name and the extension are both parts of it, and
+            // repeating them made every entry three strings where one says the same thing.
             var paged = PageSlice.From(orderedList, page, pageSize)
-                .Select(k => new
-                {
-                    path = k,
-                    name = GetFileName(k),
-                    ext = GetExtension(k)
-                })
+                .Select(k => new { path = k })
                 .ToList();
 
             var response = new
@@ -304,7 +266,7 @@ namespace FortnitePorting.Controllers
                 directory = dirPrefix?.TrimEnd('/'),
                 dedupe,
                 totalMatches = total,
-                // True when the scan was stopped early (match cap / time budget / cancellation),
+                // True when the scan was stopped early (time budget / cancellation),
                 // so there may be additional matches not represented here.
                 truncated,
                 totalPages,
@@ -322,18 +284,258 @@ namespace FortnitePorting.Controllers
             return File(responseJson, JsonResponse.ContentType);
         }
 
+        /// <summary>Paths one parallel scan task matches before it takes the next slice.</summary>
+        private const int ScanChunkSize = 16_384;
 
-        // CONTENT_CACHE_MB: decompressed-bytes cache budget in MB. The default is unlimited so every
-        // file read during content search remains cached until the mounted file set changes.
-        // Set 0 to disable it, or set a positive value to impose a manual limit.
+        /// <summary>
+        /// The ids (positions in <paramref name="index"/>) of the paths that pass the directory, prefix and
+        /// extension filters and the matcher, in path order, matched on every core.
+        /// </summary>
+        /// <remarks>
+        /// The directory and the prefix are contiguous ranges of the sorted index and each extension is a
+        /// precomputed bucket, so the candidates are one range or a few bucket slices. They are cut into
+        /// fixed slices that the cores take in turn; each slice keeps its hits in order, and concatenating
+        /// the slices restores the order of the whole. The index is sorted by path, so ascending ids are
+        /// the paths in order: several buckets are put back in order by sorting integers, not strings.
+        /// </remarks>
+        private static int[] ScanPaths(FileIndex index, string? dirPrefix, IReadOnlyList<string>? extensions,
+            string? pathPrefix, string field, PathMatcher matcher, Stopwatch stopwatch,
+            CancellationToken cancellationToken, out bool timedOut)
+        {
+            timedOut = false;
+
+            var (start, end) = index.PrefixRange(dirPrefix);
+            if (pathPrefix != null)
+            {
+                var (prefixStart, prefixEnd) = index.PrefixRange(pathPrefix);
+                start = Math.Max(start, prefixStart);
+                end = Math.Min(end, prefixEnd);
+            }
+
+            if (start >= end) return Array.Empty<int>();
+
+            // The candidates: the index range itself (Bucket null, From/To are ids), or each extension
+            // bucket's slice of it (From/To are positions in the bucket, which holds ascending ids).
+            var segments = new List<(int[]? Bucket, int From, int To)>();
+            if (extensions == null || extensions.Count == 0)
+            {
+                segments.Add((null, start, end));
+            }
+            else
+            {
+                foreach (var extension in extensions)
+                {
+                    var bucket = index.Bucket(extension);
+                    var from = Array.BinarySearch(bucket, start);
+                    if (from < 0) from = ~from;
+                    var to = Array.BinarySearch(bucket, end);
+                    if (to < 0) to = ~to;
+                    if (from < to) segments.Add((bucket, from, to));
+                }
+            }
+
+            var chunks = new List<(int[]? Bucket, int From, int To)>();
+            foreach (var (bucket, from, to) in segments)
+            {
+                for (var c = from; c < to; c += ScanChunkSize)
+                {
+                    chunks.Add((bucket, c, Math.Min(to, c + ScanChunkSize)));
+                }
+            }
+
+            var found = new int[chunks.Count][];
+            var stop = 0;
+            Parallel.For(0, chunks.Count, new ParallelOptions { MaxDegreeOfParallelism = ScanParallelism }, c =>
+            {
+                var (bucket, from, to) = chunks[c];
+                List<int>? hits = null;
+                for (var p = from; p < to; p++)
+                {
+                    // The budget is checked within a slice too, so one slow pattern cannot run on for a
+                    // whole slice after the budget has gone.
+                    if (((p - from) & 1023) == 0)
+                    {
+                        if (Volatile.Read(ref stop) != 0) break;
+                        if (cancellationToken.IsCancellationRequested || stopwatch.Elapsed > ScanTimeBudget)
+                        {
+                            Volatile.Write(ref stop, 1);
+                            break;
+                        }
+                    }
+
+                    var i = bucket == null ? p : bucket[p];
+                    var matched = field switch
+                    {
+                        "name" => matcher(index.NameAt(i)),
+                        "stem" => matcher(index.StemAt(i)),
+                        _ => matcher(index.PathAt(i))
+                    };
+
+                    if (matched) (hits ??= new List<int>()).Add(i);
+                }
+
+                found[c] = hits?.ToArray() ?? Array.Empty<int>();
+            });
+
+            timedOut = Volatile.Read(ref stop) != 0;
+
+            var total = 0;
+            foreach (var hits in found) total += hits.Length;
+            var ids = new int[total];
+            var at = 0;
+            foreach (var hits in found)
+            {
+                hits.CopyTo(ids, at);
+                at += hits.Length;
+            }
+
+            if (segments.Count > 1) Array.Sort(ids);
+            return ids;
+        }
+
+        /// <summary>
+        /// Collapses the cooked variants of one asset into a single representative entry, preferring the
+        /// canonical primary file (.uasset/.umap) over the side files (.uexp/.ubulk/.uptnl).
+        /// </summary>
+        /// <remarks>
+        /// <paramref name="sorted"/> must be sorted case-insensitively. Every variant of an asset then
+        /// sits in the contiguous run of paths that start with "&lt;base&gt;.", so one walk over the list
+        /// replaces grouping it: a query matching the whole build costs one more list of references
+        /// instead of a key string, a grouping node and two LINQ orderings per match — the difference
+        /// between a few hundred megabytes and an out-of-memory abort.
+        /// </remarks>
+        private static List<string> DedupeSorted(List<string> sorted)
+        {
+            var result = new List<string>(sorted.Count);
+            var i = 0;
+            while (i < sorted.Count)
+            {
+                var path = sorted[i];
+                var baseLength = CookedBaseLength(path);
+                if (baseLength == path.Length)
+                {
+                    // Not a cooked file, so it represents itself.
+                    result.Add(path);
+                    i++;
+                    continue;
+                }
+
+                var blockStart = result.Count;
+                var best = path;
+                var bestRank = CookedRank(path, baseLength);
+                var j = i + 1;
+                for (; j < sorted.Count; j++)
+                {
+                    var candidate = sorted[j];
+
+                    // The sort puts everything sharing this base inside the "<base>." run, so the first
+                    // path that leaves the run ends the block.
+                    if (candidate.Length <= baseLength || candidate[baseLength] != '.' ||
+                        !candidate.AsSpan(0, baseLength).Equals(path.AsSpan(0, baseLength), StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+
+                    if (CookedBaseLength(candidate) != baseLength)
+                    {
+                        // Same stem but an extension that is not a cooked one (.ucas sorts between
+                        // .ubulk and .uexp, for one): its own group, kept as it is.
+                        result.Add(candidate);
+                        continue;
+                    }
+
+                    var rank = CookedRank(candidate, baseLength);
+                    if (rank < bestRank || (rank == bestRank && candidate.Length < best.Length))
+                    {
+                        best = candidate;
+                        bestRank = rank;
+                    }
+                }
+
+                result.Add(best);
+                if (result.Count - blockStart > 1)
+                {
+                    // A block that also yielded non-cooked paths appended them before its representative.
+                    result.Sort(blockStart, result.Count - blockStart, StringComparer.OrdinalIgnoreCase);
+                }
+
+                i = j;
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// The length of <paramref name="path"/> without its cooked extension, or its full length when the
+        /// extension is not one of <see cref="CookedExtensions"/>. Allocates nothing.
+        /// </summary>
+        private static int CookedBaseLength(string path)
+        {
+            var slash = path.LastIndexOf('/');
+            var dot = path.LastIndexOf('.');
+            if (dot <= slash) return path.Length;
+
+            var ext = path.AsSpan(dot);
+            foreach (var cooked in CookedExtensions)
+            {
+                if (ext.Equals(cooked, StringComparison.OrdinalIgnoreCase)) return dot;
+            }
+
+            return path.Length;
+        }
+
+        /// <summary>
+        /// <see cref="CanonicalRank"/> for a path whose cooked extension starts at
+        /// <paramref name="baseLength"/>: 0 for the primary file, 1 for a side file. Allocates nothing.
+        /// </summary>
+        private static int CookedRank(string path, int baseLength)
+        {
+            var ext = path.AsSpan(baseLength);
+            return ext.Equals(".uasset", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".umap", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+        }
+
+        // CONTENT_CACHE_MB: decompressed-bytes cache budget in MB. 0 disables it, a positive value sets
+        // the limit, "unlimited" restores the old behaviour. The default is a quarter of the memory the
+        // GC may use: an unbounded cache filled by a whole-game scan grew past a 16 GB heap.
         private static long ResolveCacheBudget()
         {
             var v = Environment.GetEnvironmentVariable("CONTENT_CACHE_MB")?.Trim();
+            if (string.Equals(v, "unlimited", StringComparison.OrdinalIgnoreCase)) return long.MaxValue;
             if (!string.IsNullOrEmpty(v) && long.TryParse(v, out var mb) && mb >= 0)
             {
                 return mb * 1024L * 1024L;
             }
-            return long.MaxValue;
+            return HeapFraction(4);
+        }
+
+        // ASSET_JSON_CACHE_MB: budget for serialized exports kept between content searches. 0 disables
+        // it; the default is a tenth of the memory the GC may use.
+        private static long ResolveAssetJsonCacheBudget()
+        {
+            var v = Environment.GetEnvironmentVariable("ASSET_JSON_CACHE_MB")?.Trim();
+            if (!string.IsNullOrEmpty(v) && long.TryParse(v, out var mb) && mb >= 0)
+            {
+                return mb * 1024L * 1024L;
+            }
+            return HeapFraction(10);
+        }
+
+        // SEARCH_SNIPPET_RESULTS: how many matches of a content search get snippets (default 200).
+        // Snippets need each asset parsed, so this bounds the memory and time of a broad query.
+        private static int ResolveSnippetResultLimit()
+        {
+            var v = Environment.GetEnvironmentVariable("SEARCH_SNIPPET_RESULTS")?.Trim();
+            if (!string.IsNullOrEmpty(v) && int.TryParse(v, out var n) && n >= 0) return n;
+            return 200;
+        }
+
+        /// <summary>1/<paramref name="divisor"/> of the memory available to the GC (honours container and GCHeapHardLimit settings).</summary>
+        private static long HeapFraction(int divisor)
+        {
+            var available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            if (available <= 0) available = 8L * 1024 * 1024 * 1024;
+            return available / divisor;
         }
 
         // SEARCH_CONTENT_CACHE_MINUTES / SEARCH_PATH_CACHE_MINUTES / SEARCH_CACHE_MAX_MINUTES: how long a
@@ -391,7 +593,7 @@ namespace FortnitePorting.Controllers
             if (!FileIndex.For(_provider).TryGetFile(path, out var gameFile)) return null;
             if (!_provider.TrySaveAsset(gameFile, out var bytes) || bytes == null) return null;
 
-            var canCache = _contentCacheUsable &&
+            var canCache = _contentCacheUsable && MemoryGuard.CanGrow &&
                            (ContentCacheUnbounded ||
                             (Interlocked.Read(ref _bytesCacheUsed) <= long.MaxValue - bytes.Length &&
                              Interlocked.Read(ref _bytesCacheUsed) + bytes.Length <= ContentCacheBudget));
@@ -401,6 +603,10 @@ namespace FortnitePorting.Controllers
             }
             return bytes;
         }
+
+        /// <summary>Bytes held by the caches <see cref="ClearCaches"/> drops.</summary>
+        public static long CachedBytes
+            => Interlocked.Read(ref _bytesCacheUsed) + Interlocked.Read(ref _assetJsonCacheUsed);
 
         /// <summary>
         /// Drops every cached byte blob and serialized export. Called when the provider is rebuilt for a
@@ -413,6 +619,7 @@ namespace FortnitePorting.Controllers
                 BytesCache.Clear();
                 AssetJsonCache.Clear();
                 Interlocked.Exchange(ref _bytesCacheUsed, 0);
+                Interlocked.Exchange(ref _assetJsonCacheUsed, 0);
                 Volatile.Write(ref _bytesCacheFileCount, -1);
             }
         }
@@ -430,6 +637,7 @@ namespace FortnitePorting.Controllers
                 BytesCache.Clear();
                 AssetJsonCache.Clear();
                 Interlocked.Exchange(ref _bytesCacheUsed, 0);
+                Interlocked.Exchange(ref _assetJsonCacheUsed, 0);
                 Volatile.Write(ref _bytesCacheFileCount, fileCount);
                 _logger.LogInformation("Search byte cache reset for mounted file count {FileCount}", fileCount);
             }

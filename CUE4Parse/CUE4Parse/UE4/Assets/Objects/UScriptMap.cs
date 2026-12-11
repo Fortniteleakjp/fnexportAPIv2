@@ -64,6 +64,9 @@ public class UScriptMap
 
         var type = readType == ReadType.RAW ? ReadType.RAW : ReadType.MAP;
         var numEntries = Ar.Read<int>();
+        if (numEntries < 0 || numEntries > Ar.RemainingBytes)
+            throw new ParserException(Ar, $"MapProperty entry count {numEntries} does not fit in the remaining {Ar.RemainingBytes} bytes");
+
         Properties = new Dictionary<FPropertyTagType, FPropertyTagType?>(numEntries);
         for (var i = 0; i < numEntries; i++)
         {

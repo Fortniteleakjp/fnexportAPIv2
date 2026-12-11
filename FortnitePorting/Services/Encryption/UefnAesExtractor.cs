@@ -25,10 +25,14 @@ namespace FortnitePorting.Services;
 /// </summary>
 public static class UefnAesExtractor
 {
-    private const string ManifestsApi = "https://api.fortniteapi.com/v1/manifests";
-    // The list only carries the manifest id; the Epic CDN wants a per-path signed token, so the manifest
-    // itself is fetched from this mirror instead.
-    private const string ManifestUrlFormat = "https://fortnite-direct.dillycdn.com/manifests/{0}.manifest";
+    // The UEFN build comes from fljpapi, which asks Epic's launcher service for the Fortnite_Studio item with
+    // an entitled launcherAppClient2 token and returns its signed manifest URLs (same shape as the live
+    // client's build). UEFN_BUILD_API_URL points it elsewhere (prod: http://127.0.0.1:8080/...).
+    private static readonly string UefnBuildApiUrl =
+        Environment.GetEnvironmentVariable("UEFN_BUILD_API_URL") is { Length: > 0 } configured
+            ? configured
+            : "https://fljpapi.jp/api/v3/build?platform=Windows&app=uefn";
+
     private const string AppName = "Fortnite_Studio";
     private const string ExeName = "UnrealEditorFortnite-Win64-Shipping.exe";
 
@@ -38,6 +42,7 @@ public static class UefnAesExtractor
         Environment.GetEnvironmentVariable("UEFN_CHUNK_BASE")
         ?? "http://download.epicgames.com/Builds/Fortnite/CloudDir/";
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task> InFlight = new(StringComparer.Ordinal);
     private static Zlibng? _zlibng;
     private static readonly object ZlibLock = new();
 
@@ -68,45 +73,222 @@ public static class UefnAesExtractor
         }
     }
 
+    /// <summary>
+    /// UEFN manifests kept in PROJECT_ROOT/uefn_manifests: every live one fetched is saved there, and any
+    /// can be dropped in by hand. Epic only serves the newest UEFN build, so an older game build (whose pak
+    /// key the newest UEFN no longer carries) can still get its key from the UEFN build of the same version.
+    /// </summary>
+    public static string StoredManifestDirectory(string rootDir) => Path.Combine(rootDir, "uefn_manifests");
+
+    public static string? VersionOf(string? build)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(build ?? "", @"Release-(\d+\.\d+)");
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    /// <summary>
+    /// The UEFN manifest of the same release as <paramref name="gameBuild"/>: a stored one, else the live
+    /// one when it is that release (it is then stored too). Null when Epic has moved UEFN past that release
+    /// and none was kept.
+    /// </summary>
+    public static async Task<(string Path, string Build)?> GetManifestForGameAsync(string rootDir, HttpClient http,
+        string gameBuild, Action<string> log, CancellationToken ct = default, bool allowNewer = false)
+    {
+        var found = FindStoredManifestPath(rootDir, gameBuild, log);
+        if (found != null && Covers(found.Value.Build, gameBuild)) return found;
+
+        // None stored, or only an older UEFN of this release (e.g. the game got a hotfix build): ask for the live one.
+        Result result;
+        byte[] bytes;
+        try
+        {
+            (result, bytes) = await LoadFromBuildApiAsync(http, log, ct);
+        }
+        catch (Exception ex) when (found != null && ex is not OperationCanceledException)
+        {
+            log($"Live UEFN manifest unavailable ({ex.Message}); using the stored {found.Value.Build}");
+            return found;
+        }
+        StoreManifest(rootDir, result.Build, bytes, log);
+        found = FindStoredManifestPath(rootDir, gameBuild, log);
+        if (found != null || !allowNewer) return found;
+
+        // A newer UEFN is good enough for a mapping (types are added far more often than changed).
+        if (Version.TryParse(VersionOf(result.Build), out var uefnVersion) && Version.TryParse(VersionOf(gameBuild), out var gameVersion)
+            && uefnVersion > gameVersion && FindStoredManifestPath(rootDir, result.Build, log) is { } newer)
+        {
+            log($"No UEFN {gameVersion} manifest; using the newer {result.Build}");
+            return newer;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// The UEFN build's manifest deserialized ready to mount (ChunkBaseUrl + chunk cache set, so its
+    /// containers' streams resolve from the CDN). Uses the stored/live manifest of the same release as
+    /// <paramref name="gameBuild"/>, or a newer UEFN build when Epic has moved past it. Null when none is
+    /// available. Used to add UEFN's editor containers to the live provider (VfsLoader).
+    /// </summary>
+    public static async Task<(FBuildPatchAppManifest Manifest, string Build)?> GetMountableManifestAsync(
+        string rootDir, HttpClient http, string gameBuild, Action<string> log, CancellationToken ct = default)
+    {
+        var found = await GetManifestForGameAsync(rootDir, http, gameBuild, log, ct, allowNewer: true);
+        if (found == null) return null;
+
+        var chunkCacheDir = Path.Combine(rootDir, "uefn_cache", "chunks");
+        Directory.CreateDirectory(chunkCacheDir);
+        var bytes = await File.ReadAllBytesAsync(found.Value.Path, ct);
+        var manifest = FBuildPatchAppManifest.Deserialize(bytes, o =>
+        {
+            o.ChunkBaseUrl = ChunkBaseUrl;
+            o.Decompressor = ManifestZlibngDotNetDecompressor.Decompress;
+            o.DecompressorState = GetZlibng();
+            o.ChunkCacheDirectory = chunkCacheDir;
+            o.CacheChunksAsIs = false;
+        });
+        return (manifest, found.Value.Build);
+    }
+
+    /// <summary>The changelist of a build name (<c>...-CL-61384392-Windows</c> → 61384392), or 0.</summary>
+    public static long ChangelistOf(string? build)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(build ?? "", @"-CL-(\d+)");
+        return m.Success && long.TryParse(m.Groups[1].Value, out var cl) ? cl : 0;
+    }
+
+    /// <summary>
+    /// True when <paramref name="uefnBuild"/> is at least as new as <paramref name="gameBuild"/> (same release,
+    /// changelist not older). An older UEFN of the same release predates the game build: its DLLs give the
+    /// previous build's mapping, so it is used only when no newer one turns up.
+    /// </summary>
+    public static bool Covers(string? uefnBuild, string? gameBuild)
+        => VersionOf(uefnBuild) == VersionOf(gameBuild) && ChangelistOf(uefnBuild) >= ChangelistOf(gameBuild);
+
+    /// <summary>
+    /// The stored UEFN manifest of <paramref name="gameBuild"/>'s release that fits it best: the oldest one whose
+    /// changelist is not older than the game build's (UEFN of the same update), else the newest older one.
+    /// Several builds of one release (hotfix updates) are stored side by side, so the version alone is not enough.
+    /// </summary>
+    private static (string Path, string Build)? FindStoredManifestPath(string rootDir, string? gameBuild, Action<string> log)
+    {
+        var version = VersionOf(gameBuild);
+        var dir = StoredManifestDirectory(rootDir);
+        if (version == null || !Directory.Exists(dir)) return null;
+
+        var candidates = new List<(string Path, string Build, long Cl)>();
+        foreach (var path in Directory.GetFiles(dir, "*.manifest"))
+        {
+            try
+            {
+                var bytes = File.ReadAllBytes(path);
+                var manifest = FBuildPatchAppManifest.Deserialize(bytes, o =>
+                {
+                    o.Decompressor = ManifestZlibngDotNetDecompressor.Decompress;
+                    o.DecompressorState = GetZlibng();
+                });
+                var build = manifest.Meta.BuildVersion;
+                if (VersionOf(build) != version) continue;
+                candidates.Add((path, build, ChangelistOf(build)));
+            }
+            catch (Exception ex)
+            {
+                log($"Stored UEFN manifest {Path.GetFileName(path)} could not be read: {ex.Message}");
+            }
+        }
+        if (candidates.Count == 0) return null;
+
+        var gameCl = ChangelistOf(gameBuild);
+        var covering = candidates.Where(c => c.Cl >= gameCl).OrderBy(c => c.Cl).ToList();
+        var best = covering.Count > 0 ? covering[0] : candidates.OrderByDescending(c => c.Cl).First();
+        return (best.Path, best.Build);
+    }
+
+    private static void StoreManifest(string rootDir, string? build, byte[] bytes, Action<string> log)
+    {
+        if (string.IsNullOrWhiteSpace(build)) return;
+        try
+        {
+            var dir = StoredManifestDirectory(rootDir);
+            Directory.CreateDirectory(dir);
+            var name = string.Concat(build.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)) + ".manifest";
+            var path = Path.Combine(dir, name);
+            if (!File.Exists(path)) File.WriteAllBytes(path, bytes);
+        }
+        catch (Exception ex)
+        {
+            log($"Saving the UEFN manifest failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Restores the files of a manifest that <paramref name="select"/> picks (by manifest path) under
+    /// <paramref name="destRoot"/>, keeping their manifest paths. A file already there with the right size is
+    /// kept, and one found in <paramref name="reuse"/> (manifest path → local file of the same size) is copied
+    /// instead of downloaded. Returns the paths in the manifest that were selected and the bytes downloaded.
+    /// </summary>
+    public static async Task<(List<string> Files, long Downloaded)> RestoreFilesAsync(byte[] manifestBytes, string destRoot,
+        Func<string, bool> select, Func<string, string?>? reuse, Action<string> log, CancellationToken ct = default)
+    {
+        var manifest = FBuildPatchAppManifest.Deserialize(manifestBytes, o =>
+        {
+            o.ChunkBaseUrl = ChunkBaseUrl;
+            o.Decompressor = ManifestZlibngDotNetDecompressor.Decompress;
+            o.DecompressorState = GetZlibng();
+            o.CacheChunksAsIs = false;
+        });
+        var files = new List<string>();
+        long downloaded = 0;
+        foreach (var file in manifest.Files.Where(f => select(f.FileName.Replace('\\', '/'))))
+        {
+            var rel = file.FileName.Replace('\\', '/');
+            files.Add(rel);
+            var local = Path.Combine(destRoot, rel);
+            Directory.CreateDirectory(Path.GetDirectoryName(local)!);
+            if (File.Exists(local) && new FileInfo(local).Length == file.FileSize) continue;
+            var cached = reuse?.Invoke(rel);
+            if (cached != null && File.Exists(cached) && new FileInfo(cached).Length == file.FileSize)
+            {
+                File.Copy(cached, local, true);
+                log($"  {rel}: reused {cached}");
+                continue;
+            }
+            await file.GetStream().SaveFileAsync(local, maxDegreeOfParallelism: Environment.ProcessorCount, cancellationToken: ct);
+            downloaded += file.FileSize;
+        }
+        return (files, downloaded);
+    }
+
+    /// <summary>The Common DLL the AES extraction already downloaded for <paramref name="uefnBuild"/>, if any.</summary>
+    public static string CachedDownloadPath(string rootDir, string uefnBuild, string fileName)
+        => Path.Combine(rootDir, "uefn_cache", $"{uefnBuild}__{fileName}");
+
     /// <summary>Resolves the Fortnite_Studio entry and downloads + parses its build manifest.</summary>
     private static async Task<(Result Result, FBuildPatchAppManifest Manifest, string CacheDir)> LoadManifestAsync(
-        string rootDir, HttpClient http, Action<string> log, CancellationToken ct)
+        string rootDir, HttpClient http, Action<string> log, CancellationToken ct, string? gameBuild = null)
     {
-        // Manifest list -> the newest Fortnite_Studio (UEFN) build, preferring the Live-Windows label. The
-        // list keeps older builds of the same label too, so the discovery time decides between them.
-        var listJson = await http.GetStringAsync(ManifestsApi, ct);
-        var arr = JArray.Parse(listJson);
-        var entry = arr.OfType<JObject>()
-            .Where(e => string.Equals((string?)e["appName"], AppName, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(e => string.Equals((string?)e["labelName"], "Live-Windows", StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(e => (DateTime?)e["discoveredAt"] ?? DateTime.MinValue)
-            .FirstOrDefault()
-            ?? throw new InvalidOperationException($"appName '{AppName}' not found in {ManifestsApi}");
-
-        var manifestId = (string?)entry["manifestId"]
-            ?? throw new InvalidOperationException("manifestId missing for Fortnite_Studio entry");
-        var downloadUrl = string.Format(ManifestUrlFormat, Uri.EscapeDataString(manifestId));
-
-        var result = new Result
+        Result result;
+        byte[] manifestBytes;
+        (Result, byte[])? stored = null;
+        if (gameBuild != null)
         {
-            LabelName = (string?)entry["labelName"],
-            Build = (string?)entry["buildVersion"],
-            VersionName = (string?)entry["versionName"],
-            DownloadUrl = downloadUrl
-        };
-        log($"{AppName} [{result.LabelName}] {result.Build} -> {downloadUrl}");
-
-        var manifestBytes = await http.GetByteArrayAsync(downloadUrl, ct);
-        log($"Manifest downloaded: {manifestBytes.Length:N0} bytes; parsing...");
-
-        // The list's hash is the manifest file's SHA-1; a mismatch means the mirror served something else.
-        var expectedHash = (string?)entry["hash"];
-        if (!string.IsNullOrEmpty(expectedHash))
+            // Same choice as the mapping generator: the UEFN of this game build's update, fetching the live one
+            // when only an older UEFN of the release is stored.
+            var found = await GetManifestForGameAsync(rootDir, http, gameBuild, log, ct);
+            if (found != null)
+            {
+                log($"Using the stored UEFN manifest {Path.GetFileName(found.Value.Path)} ({found.Value.Build}) for the game build {gameBuild}");
+                stored = (new Result { Build = found.Value.Build, VersionName = found.Value.Build, LabelName = "stored" },
+                    await File.ReadAllBytesAsync(found.Value.Path, ct));
+            }
+        }
+        if (stored != null)
         {
-            var actualHash = Convert.ToHexString(SHA1.HashData(manifestBytes));
-            if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException(
-                    $"Manifest {manifestId} hash mismatch: expected {expectedHash}, got {actualHash}.");
+            (result, manifestBytes) = stored.Value;
+        }
+        else
+        {
+            (result, manifestBytes) = await LoadFromBuildApiAsync(http, log, ct);
+            StoreManifest(rootDir, result.Build, manifestBytes, log);
         }
 
         var cacheDir = Path.Combine(rootDir, "uefn_cache");
@@ -124,6 +306,55 @@ public static class UefnAesExtractor
         });
 
         return (result, manifest, cacheDir);
+    }
+
+    /// <summary>
+    /// fljpapi /api/v3/build?platform=Windows&amp;app=uefn → elements[0]: build version, the manifest's SHA-1 and
+    /// signed manifest URLs on several CDNs. Each URL is tried in turn; the file must match the hash.
+    /// </summary>
+    private static async Task<(Result, byte[])> LoadFromBuildApiAsync(HttpClient http, Action<string> log, CancellationToken ct)
+    {
+        var json = await http.GetStringAsync(UefnBuildApiUrl, ct);
+        var element = (JObject.Parse(json)["elements"] as JArray)?.OfType<JObject>().FirstOrDefault()
+            ?? throw new InvalidOperationException($"{UefnBuildApiUrl} returned no build.");
+
+        var result = new Result
+        {
+            LabelName = (string?)element["labelName"],
+            Build = (string?)element["buildVersion"],
+            VersionName = (string?)element["buildVersion"]
+        };
+        var expectedHash = (string?)element["hash"];
+
+        Exception? last = null;
+        foreach (var m in (element["manifests"] as JArray)?.OfType<JObject>() ?? Enumerable.Empty<JObject>())
+        {
+            var uri = (string?)m["uri"];
+            if (string.IsNullOrEmpty(uri)) continue;
+            var query = string.Join("&", ((m["queryParams"] as JArray)?.OfType<JObject>() ?? Enumerable.Empty<JObject>())
+                .Select(q => $"{Uri.EscapeDataString((string?)q["name"] ?? "")}={Uri.EscapeDataString((string?)q["value"] ?? "")}"));
+            var url = query.Length > 0 ? $"{uri}?{query}" : uri;
+            try
+            {
+                log($"{AppName} [{result.LabelName}] {result.Build} -> {uri}");
+                var bytes = await http.GetByteArrayAsync(url, ct);
+                if (!string.IsNullOrEmpty(expectedHash) &&
+                    !string.Equals(Convert.ToHexString(SHA1.HashData(bytes)), expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("manifest hash mismatch");
+                }
+                result.DownloadUrl = uri;
+                log($"Manifest downloaded: {bytes.Length:N0} bytes; parsing...");
+                return (result, bytes);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                last = ex;
+                log($"Manifest from {new Uri(uri).Host} failed: {ex.Message}");
+            }
+        }
+
+        throw new InvalidOperationException("No manifest URL of the UEFN build could be downloaded.", last);
     }
 
     /// <summary>
@@ -177,10 +408,10 @@ public static class UefnAesExtractor
     /// (a file name or path suffix) to fetch a different module (e.g. the Common DLL).
     /// </summary>
     public static async Task<DownloadResult> DownloadAsync(string rootDir, HttpClient http, string? targetFileName = null,
-        Action<string>? log = null, bool forceDownload = false, CancellationToken ct = default)
+        Action<string>? log = null, bool forceDownload = false, CancellationToken ct = default, string? gameBuild = null)
     {
         log ??= _ => { };
-        var (result, manifest, cacheDir) = await LoadManifestAsync(rootDir, http, log, ct);
+        var (result, manifest, cacheDir) = await LoadManifestAsync(rootDir, http, log, ct, gameBuild);
 
         var wanted = string.IsNullOrWhiteSpace(targetFileName) ? ExeName : targetFileName!.Replace('\\', '/');
         var file = manifest.Files.FirstOrDefault(f =>
@@ -203,21 +434,40 @@ public static class UefnAesExtractor
         };
         log($"Target: {file.FileName} ({file.FileSize:N0} bytes)");
 
-        var haveCached = File.Exists(localPath) && new FileInfo(localPath).Length == file.FileSize;
-        if (haveCached && !forceDownload)
+        // One download per file at a time: the AES extraction and the mapping generator both want the Common
+        // DLL of the same UEFN build right after a new build, and the second caller waits for the first.
+        while (true)
         {
-            log("Using cached download.");
+            if (InFlight.TryGetValue(localPath, out var running))
+            {
+                log("Waiting for the download already in progress...");
+                await running.WaitAsync(ct);
+                continue;
+            }
+            var haveCached = File.Exists(localPath) && new FileInfo(localPath).Length == file.FileSize;
+            if (haveCached && !forceDownload)
+            {
+                log("Using cached download.");
+                return dl;
+            }
+            var mine = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!InFlight.TryAdd(localPath, mine.Task)) continue;
+            try
+            {
+                log("Downloading via manifest chunks...");
+                var stream = file.GetStream();
+                await stream.SaveFileAsync(localPath + ".part", maxDegreeOfParallelism: Environment.ProcessorCount, cancellationToken: ct);
+                File.Move(localPath + ".part", localPath, true);
+                dl.Downloaded = true;
+                log($"Download complete: {localPath}");
+                return dl;
+            }
+            finally
+            {
+                InFlight.TryRemove(localPath, out Task? _);
+                mine.TrySetResult();
+            }
         }
-        else
-        {
-            log("Downloading via manifest chunks...");
-            var stream = file.GetStream();
-            await stream.SaveFileAsync(localPath, maxDegreeOfParallelism: Environment.ProcessorCount, cancellationToken: ct);
-            dl.Downloaded = true;
-            log($"Download complete: {localPath}");
-        }
-
-        return dl;
     }
 
     /// <summary>

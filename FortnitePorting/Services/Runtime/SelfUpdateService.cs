@@ -62,7 +62,9 @@ public static partial class SelfUpdateService
     /// AUTO_UPDATE: true always updates, false never contacts GitHub, and leaving it unset asks at
     /// startup. Null therefore means "not configured", which is what makes the prompt appear.
     /// </summary>
-    public static bool? AutoUpdatePreference => ReadOptionalFlag("AUTO_UPDATE");
+    // Production copy (not linked to GitHub): never replace this build with a GitHub release unless
+    // AUTO_UPDATE=true is set explicitly.
+    public static bool? AutoUpdatePreference => ReadOptionalFlag("AUTO_UPDATE") ?? false;
 
     /// <summary>Whether updating is permitted at all — false only when AUTO_UPDATE says so.</summary>
     public static bool Enabled => AutoUpdatePreference != false;

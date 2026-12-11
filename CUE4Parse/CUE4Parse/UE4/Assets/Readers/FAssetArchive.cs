@@ -1,3 +1,4 @@
+using CUE4Parse.MappingsProvider;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using CUE4Parse.UE4.Assets.Exports;
@@ -19,11 +20,26 @@ namespace CUE4Parse.UE4.Assets.Readers
         public readonly IPackage? Owner;
         public int AbsoluteOffset;
 
+        // Where the data of the export being deserialized ends. An element count that does not fit in it means the
+        // properties were misaligned, most often because the mappings lack properties the package was saved with
+        // (editor-only ones in UEFN optional segments). The archive as a whole is far too loose a bound for that.
+        internal long ExportEnd = long.MaxValue;
+
+        /// <summary>Bytes between the current position and the end of the export (or of the archive).</summary>
+        public long RemainingBytes => Math.Min(Length, ExportEnd) - Position;
+
         // Bulk data map of the save realm this archive was created from. Only set for optional segments
         internal FBulkDataMapEntry[]? BulkDataMap;
 
+        // UE6 (EZenPackageVersion.InlineBulkDataSection): inline bulk data payloads follow the export data of the
+        // package chunk and the bulk data lookup table holds their offsets in the chunk
+        internal bool InlineBulkDataSection;
+
         // Name map of the save realm this archive was created from. Only set for optional segments
         internal FNameEntrySerialized[]? RealmNameMap;
+
+        // Package flags of the save realm this archive was created from. Only set for optional segments.
+        internal EPackageFlags? RealmPackageFlags;
 
         // Ordinal of the save realm this archive was created from, base realm first. Raw package indices
         // carried by an export are local to the realm it was serialized from, so resolving them needs
@@ -37,7 +53,18 @@ namespace CUE4Parse.UE4.Assets.Readers
         public FNameEntrySerialized[]? NameMap => RealmNameMap ?? Owner?.NameMap;
 
         public bool HasUnversionedProperties => Owner?.HasFlags(EPackageFlags.PKG_UnversionedProperties) ?? false;
-        public bool IsFilterEditorOnly => Owner?.HasFlags(EPackageFlags.PKG_FilterEditorOnly) ?? false;
+        public bool IsFilterEditorOnly => RealmPackageFlags is { } realmFlags
+            ? realmFlags.HasFlag(EPackageFlags.PKG_FilterEditorOnly)
+            : Owner?.HasFlags(EPackageFlags.PKG_FilterEditorOnly) ?? false;
+        /// <summary>
+        /// The type mappings the unversioned properties read through this archive are indexed against: the editor
+        /// mappings for a save realm serialized with its editor-only properties (no <c>PKG_FilterEditorOnly</c>, as
+        /// UEFN optional segments are) when the provider has them, the game's mappings otherwise.
+        /// </summary>
+        public TypeMappings? Mappings => !IsFilterEditorOnly && Owner?.Provider?.EditorMappingsContainer?.MappingsForGame is { } editor
+            ? editor
+            : Owner?.Mappings;
+
         public bool IsLoadingFromCookedPackage => Owner?.HasFlags(EPackageFlags.PKG_Cooked) ?? false;
 
         public FAssetArchive(FArchive baseArchive, IPackage? owner, int absoluteOffset = 0, Dictionary<PayloadType, Func<FByteBulkDataHeader?, FAssetArchive?>>? payloads = null) : base(baseArchive.Versions)
@@ -60,8 +87,10 @@ namespace CUE4Parse.UE4.Assets.Readers
         /// </summary>
         internal void CopyRealmContextFrom(FAssetArchive other)
         {
+            RealmPackageFlags = other.RealmPackageFlags;
             RealmNameMap = other.RealmNameMap;
             BulkDataMap = other.BulkDataMap;
+            InlineBulkDataSection = other.InlineBulkDataSection;
             RealmIndex = other.RealmIndex;
         }
 
@@ -239,6 +268,6 @@ namespace CUE4Parse.UE4.Assets.Readers
 
         // For performance reasons we carry over the payloads dict to the cloned instance
         // Shouldn't be a big deal since we add the payloads during package initialization phase, not during object serialization
-        public override object Clone() => new FAssetArchive((FArchive) _baseArchive.Clone(), Owner, AbsoluteOffset, _payloads) { BulkDataMap = BulkDataMap, RealmNameMap = RealmNameMap, RealmIndex = RealmIndex };
+        public override object Clone() => new FAssetArchive((FArchive) _baseArchive.Clone(), Owner, AbsoluteOffset, _payloads) { BulkDataMap = BulkDataMap, InlineBulkDataSection = InlineBulkDataSection, RealmNameMap = RealmNameMap, RealmIndex = RealmIndex, RealmPackageFlags = RealmPackageFlags };
     }
 }

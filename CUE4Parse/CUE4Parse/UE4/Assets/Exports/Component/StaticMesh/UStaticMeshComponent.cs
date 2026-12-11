@@ -9,6 +9,7 @@ namespace CUE4Parse.UE4.Assets.Exports.Component.StaticMesh;
 
 public class UStaticMeshComponent : UMeshComponent
 {
+    public bool bUseDefaultCollision { get; private set; } = false;
     public FStaticMeshComponentLODInfo[] LODData;
     public FPackageIndex? MeshPaintTextureCooked;
     protected FPackageIndex? StaticMesh;
@@ -16,6 +17,9 @@ public class UStaticMeshComponent : UMeshComponent
     public override void Deserialize(FAssetArchive Ar, long validPos)
     {
         base.Deserialize(Ar, validPos);
+
+        bUseDefaultCollision = GetOrDefault(nameof(bUseDefaultCollision), bUseDefaultCollision);
+
         if (Ar.Position == validPos) return;
         if (Ar.Game is GAME_Borderlands3) Ar.ReadBoolean();
         if (Ar.Game == GAME_WorldofJadeDynasty) Ar.Position += 12;
@@ -50,18 +54,9 @@ public class UStaticMeshComponent : UMeshComponent
     {
         if (StaticMesh != null)
             return StaticMesh;
-        var mesh = new FPackageIndex();
-        var current = this;
-        while (true)
-        {
-            if (current is null) break;
-            mesh = current.GetOrDefault("StaticMesh", new FPackageIndex());
-            if (!mesh.IsNull || current.Template == null)
-                break;
-            current = current.Template.Load<UStaticMeshComponent>();
-        }
-        StaticMesh = mesh;
-        return mesh;
+
+        TryGetValue(out FPackageIndex mesh, nameof(StaticMesh));
+        return StaticMesh = mesh ?? new FPackageIndex();
     }
 
     private WeakReference<UStaticMesh> StaticMeshRef;

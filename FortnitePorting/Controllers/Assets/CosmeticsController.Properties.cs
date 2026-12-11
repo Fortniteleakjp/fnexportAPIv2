@@ -55,6 +55,7 @@ namespace FortnitePorting.Controllers
                 string? largeIcon = null;
                 string? icon = null;
                 JToken? tags = null;
+                string? rarity = null, series = null;
 
                 foreach (var export in exports)
                 {
@@ -81,6 +82,18 @@ namespace FortnitePorting.Controllers
                     // Icons: AssetPathName of LargeIcon / Icon (search DataList, then Properties, then anywhere)
                     largeIcon ??= GetAssetPath(dataList, props, token, "LargeIcon");
                     icon ??= GetAssetPath(dataList, props, token, "Icon");
+
+                    // Rarity (EFortRarity::Epic; absent = the class default, Uncommon) and series (MarvelSeries, ...)
+                    if (rarity == null)
+                    {
+                        var r = GetChild(props, "Rarity") ?? (dataList != null ? FindFirst(dataList, "Rarity") : null);
+                        if (r != null && r.Type != JTokenType.Null) rarity = r.ToString();
+                    }
+                    if (series == null)
+                    {
+                        var se = GetChild(props, "Series") ?? (dataList != null ? FindFirst(dataList, "Series") : null);
+                        series = SeriesName(se);
+                    }
 
                     // Tags (gameplay tags). Accept "Tags" or fall back to "GameplayTags".
                     if (tags == null)
@@ -110,6 +123,8 @@ namespace FortnitePorting.Controllers
                     largeIcon,
                     icon,
                     tags,
+                    rarity = rarity == null ? null : rarity.Split("::").Last(),
+                    series,
                     offerCatalog = MatchOfferCatalog(path, offerCatalogIndex)
                 };
             }
@@ -228,6 +243,24 @@ namespace FortnitePorting.Controllers
         }
 
         /// <summary>Gets the AssetPathName of a named icon property, searching DataList, Properties, then anywhere.</summary>
+        /// <summary>The series asset's name (MarvelSeries) from an object reference such as
+        /// {"ObjectName": "FortItemSeriesDefinition'MarvelSeries'", "ObjectPath": ".../MarvelSeries.0"}.</summary>
+        private static string? SeriesName(JToken? node)
+        {
+            if (node == null || node.Type == JTokenType.Null) return null;
+            var name = (GetChild(node, "ObjectName") ?? node).ToString();
+            var quote = name.IndexOf('\'');
+            if (quote >= 0)
+            {
+                var end = name.IndexOf('\'', quote + 1);
+                return end > quote ? name[(quote + 1)..end] : null;
+            }
+            var objectPath = GetChild(node, "ObjectPath")?.ToString() ?? GetChild(node, "AssetPathName")?.ToString();
+            if (string.IsNullOrEmpty(objectPath)) return null;
+            var last = objectPath.Split('/').Last();
+            return last.Split('.')[0];
+        }
+
         private static string? GetAssetPath(JToken? dataList, JToken? props, JToken root, string propertyName)
         {
             var node = (dataList != null ? FindFirst(dataList, propertyName) : null)
@@ -312,16 +345,22 @@ namespace FortnitePorting.Controllers
             return null;
         }
 
-        private static List<string> EnumerateUassetFiles(IEnumerable<IAesVfsReader> readers, string directory)
+        /// <summary>
+        /// The .uasset paths under <paramref name="directory"/> in the given archives, in index order. The
+        /// full-index scan runs once per archive set and directory; later requests reuse the list.
+        /// </summary>
+        private static IReadOnlyList<string> EnumerateUassetFiles(IEnumerable<IAesVfsReader> readers, string directory)
         {
-            return ArchiveFileIndex.For(readers)
-                .Where(k =>
-                {
-                    var norm = k.Replace('\\', '/');
-                    return norm.Contains(directory, StringComparison.OrdinalIgnoreCase) &&
-                           norm.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase);
-                })
-                .ToList();
+            return ArchiveFileIndex.Cached(readers, "cosmetics-uasset:" + directory, archives =>
+                ArchiveFileIndex.For(archives)
+                    .AsParallel().AsOrdered()
+                    .Where(k =>
+                    {
+                        var norm = k.Replace('\\', '/');
+                        return norm.Contains(directory, StringComparison.OrdinalIgnoreCase) &&
+                               norm.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase);
+                    })
+                    .ToArray());
         }
 
         /// <summary>
@@ -349,7 +388,12 @@ namespace FortnitePorting.Controllers
         /// Scans the given readers for OfferCatalog textures and builds the lookup index.
         /// Empty when the PAK has no OfferCatalog/Content/Textures directory.
         /// </summary>
-        private static OfferCatalogIndex BuildOfferCatalogIndex(IEnumerable<IAesVfsReader> readers)
+        private static OfferCatalogIndex BuildOfferCatalogIndex(IEnumerable<IAesVfsReader> readers) =>
+            // Walking every file of every archive took seconds per request; the index only changes with
+            // the mount state, so it is built once per archive set and then only read.
+            ArchiveFileIndex.Cached(readers, "cosmetics-offercatalog", ScanOfferCatalogIndex);
+
+        private static OfferCatalogIndex ScanOfferCatalogIndex(IEnumerable<IAesVfsReader> readers)
         {
             var index = new OfferCatalogIndex();
             foreach (var reader in readers)

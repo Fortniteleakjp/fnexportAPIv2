@@ -51,6 +51,26 @@ public static class MappingStore
             ? new DirectoryInfo(DirectoryPath).GetFiles("*.usmap").OrderByDescending(f => f.LastWriteTimeUtc)
             : [];
 
+    /// <summary>
+    /// The current name of a mapping that was renamed, from <c>mappings/aliases.json</c>
+    /// (<c>{"FortniteGame_44_00_zs.usmap": "++Fortnite+Release-44.00-CL-61084164-Windows_zs.usmap"}</c>), so links to
+    /// the old name keep working. Null when there is none.
+    /// </summary>
+    public static string? Alias(string name)
+    {
+        var path = Path.Combine(DirectoryPath, "aliases.json");
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var map = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path));
+            return map != null && map.TryGetValue(name, out var target) && Find(target) != null ? target : null;
+        }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     public static FileInfo? Find(string name)
     {
         try

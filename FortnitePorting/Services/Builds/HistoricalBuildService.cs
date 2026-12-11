@@ -108,6 +108,9 @@ public sealed class BuildLease : IDisposable
 /// </summary>
 public sealed class HistoricalBuildService : IAsyncDisposable
 {
+    /// <summary>Roughly what one more mounted build adds to the heap.</summary>
+    private const long MountedBuildBytes = 4L * 1024 * 1024 * 1024;
+
     private readonly BuildHistoryStore _store;
     private readonly Zlibng _zlibng;
     private readonly IFileProvider _liveProvider;
@@ -141,6 +144,27 @@ public sealed class HistoricalBuildService : IAsyncDisposable
 
         _idleSweep = new Timer(_ => SweepIdle(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
+
+    /// <summary>
+    /// The build kept mounted all the time: the newest archived build other than the live one, i.e. the one
+    /// every "what changed" request compares against. It is never swept for idleness nor evicted, so those
+    /// requests do not pay for a mount (tens of seconds). Null when no such build exists.
+    /// </summary>
+    public string? PinnedBuild
+    {
+        get
+        {
+            var live = _manifestService.GameBuild;
+            return _store.GetBuilds()
+                .Where(b => b.HasManifest && !string.Equals(b.BuildVersion, live, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(b => long.TryParse(b.Changelist, out var cl) ? cl : 0)
+                .Select(b => b.BuildVersion)
+                .FirstOrDefault();
+        }
+    }
+
+    private bool IsPinned(LoadedHistoricalBuild build)
+        => string.Equals(build.BuildVersion, PinnedBuild, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Build versions currently mounted, newest use first.</summary>
     public IReadOnlyList<LoadedHistoricalBuild> Loaded
@@ -280,6 +304,7 @@ public sealed class HistoricalBuildService : IAsyncDisposable
                                    "or the build was never seen by this instance.");
 
             EvictUntilRoomLocked();
+            MemoryGuard.MakeRoom(MountedBuildBytes);
 
             var stopwatch = Stopwatch.StartNew();
             Console.WriteLine($"\n=== Mounting the archived build {buildVersion} ===");
@@ -309,7 +334,15 @@ public sealed class HistoricalBuildService : IAsyncDisposable
             // Old builds deserialize against the mapping of the build that shipped them; we only have
             // the live one. It is close enough for path/size/content reads, and the alternative — no
             // mapping at all — would fail far more assets.
-            provider.MappingsContainer = _liveProvider.MappingsContainer;
+            // A mapping made for this very build (generated here from its UEFN DLLs) is used when there is one,
+            // and one is started in the background when there is not; the provider switches to it when done.
+            var ownMapping = MappingService.FindStoredMapping(Path.Combine(AppPaths.ProjectRoot, "mappings"), buildVersion);
+            provider.MappingsContainer = ownMapping != null
+                ? new CUE4Parse.MappingsProvider.Usmap.FileUsmapTypeMappingsProvider(ownMapping)
+                : _liveProvider.MappingsContainer;
+            if (ownMapping != null) Console.WriteLine($"  Using the mapping made for {buildVersion}: {Path.GetFileName(ownMapping)}");
+            Mappings.EditorMappings.Apply(provider, AppPaths.ProjectRoot, buildVersion);
+            Mappings.WineMappingGenerator.EnsureAsync(provider, AppPaths.ProjectRoot, buildVersion);
 
             VfsLoader.LoadAllVfsFiles(provider, manifest);
 
@@ -342,6 +375,28 @@ public sealed class HistoricalBuildService : IAsyncDisposable
         {
             _loadLock.Release();
         }
+    }
+
+    /// <summary>
+    /// After a new build goes live: every other build is unmounted, so memory goes to the new build only,
+    /// and the retention policy (<see cref="BuildHistoryStore.ApplyRetention"/>) decides whose archived
+    /// data is deleted: the newest BUILD_HISTORY_KEEP builds (default 3: the new one and the two before it,
+    /// imported ones included) stay mountable. Returns what was dropped.
+    /// </summary>
+    public (List<string> Unloaded, List<string> Pruned) DropAllExcept(string currentBuild)
+    {
+        List<string> loaded;
+        lock (_loaded)
+        {
+            loaded = _loaded.Keys.Where(b => !string.Equals(b, currentBuild, StringComparison.OrdinalIgnoreCase)).ToList();
+        }
+        var unloaded = loaded.Where(Unload).ToList();
+        var pruned = _store.ApplyRetention(currentBuild);
+        // Give the old build's memory back to the OS, not only to the GC heap (compacts the large object heap).
+        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        return (unloaded, pruned);
     }
 
     /// <summary>Drops a mounted archived build and frees its memory. Returns false when it was not loaded.</summary>
@@ -422,10 +477,10 @@ public sealed class HistoricalBuildService : IAsyncDisposable
 
                 // A build with readers on it must not be pulled away from them; if every mounted build
                 // is busy, going over the cap briefly is the lesser evil.
-                victim = _loaded.Values.Where(x => x.InFlight == 0).OrderBy(x => x.LastUsedUtc).FirstOrDefault();
+                victim = _loaded.Values.Where(x => x.InFlight == 0 && !IsPinned(x)).OrderBy(x => x.LastUsedUtc).FirstOrDefault();
                 if (victim == null)
                 {
-                    Console.WriteLine($"  All {_loaded.Count} mounted archived build(s) are in use; " +
+                    Console.WriteLine($"  All {_loaded.Count} mounted archived build(s) are in use or kept warm; " +
                                       "loading another one anyway rather than interrupting a request.");
                     return;
                 }
@@ -449,7 +504,7 @@ public sealed class HistoricalBuildService : IAsyncDisposable
         List<LoadedHistoricalBuild> stale;
         lock (_loaded)
         {
-            stale = _loaded.Values.Where(x => x.LastUsedUtc < cutoff && x.InFlight == 0).ToList();
+            stale = _loaded.Values.Where(x => x.LastUsedUtc < cutoff && x.InFlight == 0 && !IsPinned(x)).ToList();
             foreach (var build in stale)
             {
                 _loaded.Remove(build.BuildVersion);

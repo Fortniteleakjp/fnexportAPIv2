@@ -80,9 +80,9 @@ public class FControlRigOverrideValue
                 var type = struc.Name;
                 Struct? propMappings = null;
                 if (struc is UScriptClass)
-                    Ar.Owner!.Mappings?.Types.TryGetValue(type, out propMappings);
+                    Ar.Mappings?.Types.TryGetValue(type, out propMappings);
                 else
-                    propMappings = new SerializedStruct(Ar.Owner!.Mappings, struc);
+                    propMappings = new SerializedStruct(Ar.Mappings, struc);
 
                 KeyValuePair<int, PropertyInfo>? propInfo = new();
                 for (int index = 0; index < property.Property.Path.Length; index++)
@@ -95,9 +95,9 @@ public class FControlRigOverrideValue
                     {
                         var inner = propInfo.Value.Value.MappingType;
                         if (inner.StructType is not null)
-                            Ar.Owner!.Mappings?.Types.TryGetValue(inner.StructType, out propMappings);
+                            Ar.Mappings?.Types.TryGetValue(inner.StructType, out propMappings);
                         else if (inner.Struct is not null)
-                            propMappings = new SerializedStruct(Ar.Owner!.Mappings, inner.Struct);
+                            propMappings = new SerializedStruct(Ar.Mappings, inner.Struct);
                         else
                             return;
                     }
