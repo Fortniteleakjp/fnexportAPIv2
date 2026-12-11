@@ -15,11 +15,27 @@ namespace FortnitePorting.Services.Mappings;
 /// removed again once the mapping is written. Settings: MAPPINGS_GENERATOR_DIR (default /opt/mapgen) holds the exe
 /// and the wine prefix (prefix/); MAPPINGS_GENERATOR=false turns it off; WINE overrides the wine binary.
 /// </para>
+/// <para>
+/// From the same DLLs a second mapping is made that keeps the editor-only properties (<c>--include-editor-only</c>),
+/// saved as <c>mappings/editor/&lt;build&gt;_zs.usmap</c>. UEFN optional segments (<c>.o.uasset</c>) are saved with
+/// those properties, so their unversioned property indices only line up with it; the game's packages need the
+/// mapping without them. It lives in a subfolder so it is never picked or listed as the game mapping
+/// (<see cref="MappingService"/>, <see cref="MappingStore"/> look at mappings/ itself only), and it is loaded into
+/// <c>EditorMappingsContainer</c> beside the game mapping (<see cref="EditorMappings"/>).
+/// MAPPINGS_GENERATOR_EDITOR=false stops making it.
+/// </para>
 /// </summary>
 public static class WineMappingGenerator
 {
     private const string ExeName = "UEFNStaticMappingsGenerator.exe";
+    // Keyed by the full build name: the live build and the previous one are often the same release (44.00).
     private static readonly ConcurrentDictionary<string, Task> Running = new(StringComparer.OrdinalIgnoreCase);
+    // One generation at a time: each downloads ~2 GB of DLLs and runs wine, and the host has no swap.
+    private static readonly SemaphoreSlim Gate = new(1, 1);
+    // Builds whose editor mapping could not be made (e.g. their DLLs are gone from the CDN), and until when not
+    // to try again: every mount and mapping reload asks for it.
+    private static readonly ConcurrentDictionary<string, DateTime> EditorFailedUntil = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly TimeSpan EditorRetryAfter = TimeSpan.FromHours(6);
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
 
     private static string WorkDir => Environment.GetEnvironmentVariable("MAPPINGS_GENERATOR_DIR") is { Length: > 0 } d ? d : "/opt/mapgen";
@@ -34,42 +50,72 @@ public static class WineMappingGenerator
     public static string? OwnMappingPath(string rootDir, string gameBuild)
         => MappingService.FullBuildName(gameBuild) is { } name ? Path.Combine(rootDir, "mappings", name + "_zs.usmap") : null;
 
+    /// <summary>Whether the mapping with the editor-only properties is made too (MAPPINGS_GENERATOR_EDITOR, default on).</summary>
+    public static bool EditorEnabled =>
+        !string.Equals(Environment.GetEnvironmentVariable("MAPPINGS_GENERATOR_EDITOR"), "false", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The file the mapping of <paramref name="gameBuild"/> with the editor-only properties is saved as, or
+    /// null: <c>mappings/editor/&lt;build&gt;_zs.usmap</c>.</summary>
+    public static string? EditorMappingPath(string rootDir, string gameBuild)
+        => MappingService.FullBuildName(gameBuild) is { } name ? Path.Combine(rootDir, "mappings", "editor", name + "_zs.usmap") : null;
+
     /// <summary>The name generated mappings had before (<c>FortniteGame_44_00_zs.usmap</c>), so one made
     /// under it is not made again.</summary>
     private static string? LegacyMappingPath(string rootDir, string gameBuild)
         => MappingService.ShortBuildName(gameBuild) is { } name ? Path.Combine(rootDir, "mappings", name + "_zs.usmap") : null;
 
-    /// <summary>Starts generating the mapping of <paramref name="gameBuild"/> unless it exists or is being made.</summary>
+    private static bool GameMappingExists(string rootDir, string gameBuild, string target)
+        => File.Exists(target) || LegacyMappingPath(rootDir, gameBuild) is { } legacy && File.Exists(legacy);
+
+    /// <summary>Starts generating the mappings of <paramref name="gameBuild"/> (the game's, and the one with the
+    /// editor-only properties) that do not exist yet, unless they are being made. Generations run one at a time.</summary>
     public static void EnsureAsync(IFileProvider provider, string rootDir, string? gameBuild)
     {
         if (string.IsNullOrWhiteSpace(gameBuild) || !Enabled) return;
         if (string.IsNullOrEmpty(rootDir)) rootDir = AppPaths.ProjectRoot;
         var target = OwnMappingPath(rootDir, gameBuild);
-        if (target == null || File.Exists(target) || LegacyMappingPath(rootDir, gameBuild) is { } legacy && File.Exists(legacy)) return;
-        var version = UefnAesExtractor.VersionOf(gameBuild) ?? gameBuild;
+        if (target == null) return;
+        var editorTarget = EditorEnabled ? EditorMappingPath(rootDir, gameBuild) : null;
+        var needGame = !GameMappingExists(rootDir, gameBuild, target);
+        var needEditor = editorTarget != null && !File.Exists(editorTarget)
+                         && !(EditorFailedUntil.TryGetValue(gameBuild, out var until) && until > DateTime.UtcNow);
+        if (!needGame && !needEditor) return;
+        var key = MappingService.FullBuildName(gameBuild) ?? gameBuild;
 
-        Running.GetOrAdd(version, _ => Task.Run(async () =>
+        Running.GetOrAdd(key, _ => Task.Run(async () =>
         {
+            await Gate.WaitAsync();
             try
             {
-                await GenerateAsync(provider, rootDir, gameBuild, target);
+                // Checked again: another build's turn may have taken a while, and its mapping may be made by now.
+                var game = GameMappingExists(rootDir, gameBuild, target) ? null : target;
+                var editor = editorTarget != null && !File.Exists(editorTarget) ? editorTarget : null;
+                if (game != null || editor != null)
+                    await GenerateAsync(provider, rootDir, gameBuild, game, editor);
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"[mapgen] {gameBuild}: {ex.Message}");
+                // Only an editor mapping was wanted: wait before downloading the DLLs again. A missing game
+                // mapping is retried as before (a new build's UEFN may simply not be out yet).
+                if (!needGame && editorTarget != null) EditorFailedUntil[gameBuild] = DateTime.UtcNow + EditorRetryAfter;
             }
             finally
             {
-                Running.TryRemove(version, out Task? _);
+                Gate.Release();
+                Running.TryRemove(key, out Task? _);
             }
         }));
     }
 
-    private static async Task GenerateAsync(IFileProvider provider, string rootDir, string gameBuild, string target)
+    /// <summary>Downloads the DLLs of <paramref name="gameBuild"/> and writes the mappings asked for (either may be
+    /// null), then reloads the mappings of <paramref name="provider"/> (when given).</summary>
+    private static async Task GenerateAsync(IFileProvider? provider, string rootDir, string gameBuild, string? target, string? editorTarget)
     {
         void Log(string m) => Console.WriteLine($"[mapgen] {m}");
         var watch = Stopwatch.StartNew();
-        Log($"Generating the mapping of {gameBuild} from the UEFN DLLs (wine)...");
+        Log($"Generating the {(target != null && editorTarget != null ? "game and editor mappings" : target != null ? "mapping" : "editor mapping")} " +
+            $"of {gameBuild} from the UEFN DLLs (wine)...");
 
         var uefn = await UefnAesExtractor.GetManifestForGameAsync(rootDir, Http, gameBuild, Log, allowNewer: true)
                    ?? throw new InvalidOperationException("no UEFN manifest of this release (Epic serves a newer one; put the right one in uefn_manifests/)");
@@ -108,8 +154,9 @@ public static class WineMappingGenerator
         // Only what the generator loads: the UEFN Binaries/Win64 DLLs and .version, plus the game's own
         // Binaries/Win64 DLLs that UEFN lacks (shared runtime: CRT, TBB, ...). The Common DLL the AES extraction
         // already downloaded is copied rather than fetched again.
-        var version = (UefnAesExtractor.VersionOf(gameBuild) ?? "x").Replace('.', '_');
-        var binRoot = Path.Combine(WorkDir, "bin", version);
+        // One folder per build: two builds of a release (44.00) must not share it.
+        var binRoot = Path.Combine(WorkDir, "bin", string.Concat((MappingService.FullBuildName(gameBuild) ?? gameBuild)
+            .Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' ? c : '_')).Trim('_'));
         const string Win64 = "FortniteGame/Binaries/Win64/";
         static bool InWin64(string p) => p.StartsWith(Win64, StringComparison.OrdinalIgnoreCase) && p.IndexOf('/', Win64.Length) < 0;
         var download = Stopwatch.StartNew();
@@ -140,7 +187,44 @@ public static class WineMappingGenerator
         Log($"Files ready in {downloadSeconds:F1}s: {studioFiles.Count} UEFN + {gameFiles.Count} game file(s), " +
             $"{(studioBytes + gameBytes) / 1048576.0:F0} MB downloaded");
 
-        var output = Path.Combine(WorkDir, "out", Path.GetFileName(target));
+        var win64Dir = Path.Combine(binRoot, Win64);
+        try
+        {
+            if (target != null)
+            {
+                var seconds = await RunGeneratorAsync(win64Dir, target, editorOnly: false);
+                Log($"✓ {Path.GetFileName(target)}: download {downloadSeconds:F1}s, generation {seconds:F1}s, " +
+                    $"total {watch.Elapsed.TotalSeconds:F1}s (UEFN {uefn.Build}); switching to it");
+            }
+            if (editorTarget != null)
+            {
+                try
+                {
+                    var seconds = await RunGeneratorAsync(win64Dir, editorTarget, editorOnly: true);
+                    Log($"✓ editor/{Path.GetFileName(editorTarget)} (with the editor-only properties): generation {seconds:F1}s, " +
+                        $"total {watch.Elapsed.TotalSeconds:F1}s (UEFN {uefn.Build})");
+                }
+                catch (Exception ex) when (target != null)
+                {
+                    // The game mapping is made: still switch to it. The editor one is tried again later.
+                    Log($"{gameBuild}: the editor mapping failed: {ex.Message}");
+                    EditorFailedUntil[gameBuild] = DateTime.UtcNow + EditorRetryAfter;
+                }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(binRoot, true); } catch { }
+        }
+        if (provider != null) FileProviderFactory.ReloadMappings(provider, rootDir, gameBuild);
+    }
+
+    /// <summary>Runs the generator on the DLLs in <paramref name="win64Dir"/> and saves the mapping as
+    /// <paramref name="target"/>; with <paramref name="editorOnly"/> it keeps the editor-only properties.
+    /// Returns the seconds the generator ran.</summary>
+    private static async Task<double> RunGeneratorAsync(string win64Dir, string target, bool editorOnly)
+    {
+        var output = Path.Combine(WorkDir, "out", (editorOnly ? "editor_" : "") + Path.GetFileName(target));
         Directory.CreateDirectory(Path.GetDirectoryName(output)!);
         File.Delete(output);
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("WINE") is { Length: > 0 } w ? w : "wine")
@@ -150,12 +234,13 @@ public static class WineMappingGenerator
             RedirectStandardError = true,
             UseShellExecute = false
         };
-        foreach (var arg in new[]
-                 {
-                     Path.Combine(WorkDir, ExeName), "--dir", WinePath(Path.Combine(binRoot, Win64)), "--compression", "zstd",
-                     "--no-infer", "--no-wait", "--out", WinePath(output)
-                 })
-            start.ArgumentList.Add(arg);
+        var args = new List<string>
+        {
+            Path.Combine(WorkDir, ExeName), "--dir", WinePath(win64Dir), "--compression", "zstd",
+            "--no-infer", "--no-wait", "--out", WinePath(output)
+        };
+        if (editorOnly) args.Add("--include-editor-only");
+        foreach (var arg in args) start.ArgumentList.Add(arg);
         start.Environment["WINEPREFIX"] = Path.Combine(WorkDir, "prefix");
         start.Environment["WINEDEBUG"] = "-all";
         start.Environment["HOME"] = WorkDir;
@@ -182,7 +267,7 @@ public static class WineMappingGenerator
 
             string text;
             lock (log) text = log.ToString();
-            await File.WriteAllTextAsync(Path.Combine(WorkDir, "last-run.log"), text);
+            await File.WriteAllTextAsync(Path.Combine(WorkDir, editorOnly ? "last-run-editor.log" : "last-run.log"), text);
             if (process.ExitCode != 0 || !File.Exists(output))
             {
                 var tail = string.Join(" | ", text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith("[download]")).TakeLast(3));
@@ -193,10 +278,7 @@ public static class WineMappingGenerator
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         File.Copy(output, target + ".tmp", true);
         File.Move(target + ".tmp", target, true);
-        Log($"✓ {Path.GetFileName(target)}: download {downloadSeconds:F1}s, generation {generate.Elapsed.TotalSeconds:F1}s, " +
-            $"total {watch.Elapsed.TotalSeconds:F1}s (UEFN {uefn.Build}); switching to it");
-        try { Directory.Delete(binRoot, true); } catch { }
-        FileProviderFactory.ReloadMappings(provider, rootDir, gameBuild);
+        return generate.Elapsed.TotalSeconds;
     }
 
     private static string WinePath(string unixPath) => "Z:" + Path.GetFullPath(unixPath).Replace('/', '\\');

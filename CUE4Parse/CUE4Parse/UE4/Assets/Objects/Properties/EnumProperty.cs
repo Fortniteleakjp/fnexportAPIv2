@@ -59,8 +59,8 @@ public class EnumProperty : FPropertyTagType<FName>
             return string.Concat(enumName, "::", index);
         }
 
-        if (Ar.Owner.Mappings != null &&
-            Ar.Owner.Mappings.Enums.TryGetValue(enumName, out var values) &&
+        if (Ar.Mappings != null &&
+            Ar.Mappings.Enums.TryGetValue(enumName, out var values) &&
             values.TryGetValue(index, out var member))
         {
             return string.Concat(enumName, "::", member);

@@ -1,3 +1,4 @@
+using CUE4Parse.MappingsProvider;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using CUE4Parse.UE4.Assets.Exports;
@@ -55,6 +56,15 @@ namespace CUE4Parse.UE4.Assets.Readers
         public bool IsFilterEditorOnly => RealmPackageFlags is { } realmFlags
             ? realmFlags.HasFlag(EPackageFlags.PKG_FilterEditorOnly)
             : Owner?.HasFlags(EPackageFlags.PKG_FilterEditorOnly) ?? false;
+        /// <summary>
+        /// The type mappings the unversioned properties read through this archive are indexed against: the editor
+        /// mappings for a save realm serialized with its editor-only properties (no <c>PKG_FilterEditorOnly</c>, as
+        /// UEFN optional segments are) when the provider has them, the game's mappings otherwise.
+        /// </summary>
+        public TypeMappings? Mappings => !IsFilterEditorOnly && Owner?.Provider?.EditorMappingsContainer?.MappingsForGame is { } editor
+            ? editor
+            : Owner?.Mappings;
+
         public bool IsLoadingFromCookedPackage => Owner?.HasFlags(EPackageFlags.PKG_Cooked) ?? false;
 
         public FAssetArchive(FArchive baseArchive, IPackage? owner, int absoluteOffset = 0, Dictionary<PayloadType, Func<FByteBulkDataHeader?, FAssetArchive?>>? payloads = null) : base(baseArchive.Versions)

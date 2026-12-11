@@ -353,9 +353,9 @@ public class UObject : AbstractPropertyHolder
 
         Struct? propMappings = null;
         if (struc is UScriptClass)
-            Ar.Owner!.Mappings?.Types.TryGetValue(type, out propMappings);
+            Ar.Mappings?.Types.TryGetValue(type, out propMappings);
         else
-            propMappings = new SerializedStruct(Ar.Owner!.Mappings, struc);
+            propMappings = new SerializedStruct(Ar.Mappings, struc);
 
         if (propMappings == null)
         {
@@ -427,9 +427,9 @@ public class UObject : AbstractPropertyHolder
         var type = struc.Name;
         Struct? propMappings = null;
         if (struc is UScriptClass)
-            Ar.Owner!.Mappings?.Types.TryGetValue(type, out propMappings);
+            Ar.Mappings?.Types.TryGetValue(type, out propMappings);
         else
-            propMappings = new SerializedStruct(Ar.Owner!.Mappings, struc);
+            propMappings = new SerializedStruct(Ar.Mappings, struc);
 
         if (propMappings is null)
         {

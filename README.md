@@ -660,6 +660,21 @@ Windows x64とUEFNのDLL一式が必要です。UHTのレイアウトはUE 6.0�
 出力名は `.version` のBranchNameとChangelistから決まり、圧縮方式に応じて `_zs` / `_br` / `_oo` が付きます。
 `load=true` は、生成・検証後のマッピングを現在のプロバイダーに適用し、キャッシュを更新します。UEFNとマウント中のゲームのビルド番号やCLが異なる場合も適用します。ダウンロード時は `X-Usmap-Loaded: true`、`download=false` 時はJSONの `loaded: true` で適用結果を確認できます。
 
+#### Linux での自動生成とエディター用マッピング
+
+Linux では、マウント中のビルドのマッピングを、同じリリースの UEFN の DLL から wine で自動生成します
+（`MAPPINGS_GENERATOR_DIR`、既定 `/opt/mapgen` に生成ツールと wine の prefix を置きます。`MAPPINGS_GENERATOR=false` で無効）。
+ゲーム用は `mappings/<ビルド名>_zs.usmap` に保存し、同じ DLL からエディター専用プロパティを含むマッピング
+（生成ツールの `--include-editor-only`）も作って `mappings/editor/<ビルド名>_zs.usmap` に保存します。
+
+- UEFN の追加データ（optional segment、`.o.uasset`）はエディター専用プロパティを含む並びで保存されていて、
+  パッケージフラグに `PKG_FilterEditorOnly` がありません。そのような部分はエディター用、それ以外はゲーム用のマッピングで読みます。
+  ゲーム用だけでは番号がずれ、Niagara のカーブ（`NiagaraDataInterfaceCurve` など）の値などが正しく読めません。
+- エディター用はサブフォルダーにあるため、`/api/v1/mappings` の一覧や既定のマッピングには出ません。
+- エディター用が無いビルドでは、追加データもゲーム用で読みます（従来どおり）。生成に失敗したビルドは6時間後まで再試行しません。
+- 生成はビルド単位で1つずつ行います（ダウンロードした DLL はビルドごとの作業フォルダーに置き、終わったら消します）。
+  ゲーム用が既にあるビルドでも、エディター用が無ければ生成します。`MAPPINGS_GENERATOR_EDITOR=false` でエディター用の生成と読み込みを止めます。
+
 #### DataTable の行構造体の補完（`inferRowStructs`）
 
 UEFN の DLL には、ゲーム本体だけにコンパイルされている GameFeature プラグインの型が入っていません

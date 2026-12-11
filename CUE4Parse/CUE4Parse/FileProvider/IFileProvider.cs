@@ -58,6 +58,14 @@ namespace CUE4Parse.FileProvider
         public ITypeMappingsProvider? MappingsContainer { get; set; }
 
         /// <summary>
+        /// Type Mappings that keep the editor-only properties, for the save realms that were serialized without
+        /// <c>PKG_FilterEditorOnly</c> (UEFN optional segments, <c>.o.uasset</c>). Their unversioned property indices
+        /// count the editor-only properties, so reading them with <see cref="MappingsContainer"/> misaligns them.
+        /// Null when there are none; those realms then fall back to <see cref="MappingsContainer"/>.
+        /// </summary>
+        public ITypeMappingsProvider? EditorMappingsContainer { get; set; }
+
+        /// <summary>
         /// Whether UStructs serialized by this file provider should read the script data
         /// </summary>
         public bool ReadScriptData { get; set; }

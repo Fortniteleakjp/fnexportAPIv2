@@ -636,6 +636,22 @@ Generation accepts `dir`, `compression` (`zstd` by default; also `brotli`, `oodl
 The output name uses BranchName and Changelist from the installed `.version` file, with `_zs`, `_br` or `_oo` for compression.
 `load=true` applies the generated and verified mapping to the current provider and clears derived caches, including when UEFN and the mounted game have different build numbers or changelists. Downloads report `X-Usmap-Loaded: true`; `download=false` reports `loaded: true` in JSON.
 
+#### Automatic generation on Linux and the editor mapping
+
+On Linux the mapping of a mounted build is generated automatically from the UEFN DLLs of the same release under wine
+(`MAPPINGS_GENERATOR_DIR`, default `/opt/mapgen`, holds the generator and the wine prefix; `MAPPINGS_GENERATOR=false` turns it off).
+The game mapping is saved as `mappings/<build>_zs.usmap`, and a second mapping that keeps the editor-only properties
+(the generator's `--include-editor-only`) is made from the same DLLs and saved as `mappings/editor/<build>_zs.usmap`.
+
+- UEFN optional segments (`.o.uasset`) are saved with their editor-only properties and lack `PKG_FilterEditorOnly` in their
+  package flags. Those parts are read with the editor mapping, everything else with the game mapping. With the game mapping
+  alone their property indices are off, and values such as those of Niagara curves (`NiagaraDataInterfaceCurve`, ...) are misread.
+- The editor mapping lives in a subfolder, so it is not listed by `/api/v1/mappings` and never becomes the default mapping.
+- A build without an editor mapping reads its optional segments with the game mapping, as before. A build whose generation
+  failed is not tried again for 6 hours.
+- Generations run one build at a time (the DLLs go to a per-build work folder that is removed afterwards). A build that already
+  has its game mapping still gets the editor one. `MAPPINGS_GENERATOR_EDITOR=false` stops making and loading the editor mapping.
+
 #### Filling in DataTable row structs (`inferRowStructs`)
 
 UEFN's DLLs don't contain the game feature plugins that are only compiled into the game client

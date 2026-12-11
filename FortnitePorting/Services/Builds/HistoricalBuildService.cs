@@ -341,6 +341,7 @@ public sealed class HistoricalBuildService : IAsyncDisposable
                 ? new CUE4Parse.MappingsProvider.Usmap.FileUsmapTypeMappingsProvider(ownMapping)
                 : _liveProvider.MappingsContainer;
             if (ownMapping != null) Console.WriteLine($"  Using the mapping made for {buildVersion}: {Path.GetFileName(ownMapping)}");
+            Mappings.EditorMappings.Apply(provider, AppPaths.ProjectRoot, buildVersion);
             Mappings.WineMappingGenerator.EnsureAsync(provider, AppPaths.ProjectRoot, buildVersion);
 
             VfsLoader.LoadAllVfsFiles(provider, manifest);

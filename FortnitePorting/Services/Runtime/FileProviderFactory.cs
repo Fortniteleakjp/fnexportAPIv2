@@ -253,6 +253,8 @@ public static class FileProviderFactory
         // Our own mapping of this build, made from the UEFN DLLs under wine, in the background beside the
         // downloaded one; the provider switches to it when it is written (no-op when it already exists).
         Mappings.WineMappingGenerator.EnsureAsync(provider, rootDir, gameBuild);
+        // The mapping with the editor-only properties, for UEFN optional segments (beside the game mapping).
+        Mappings.EditorMappings.Apply(provider, rootDir, gameBuild);
         if (usmapPath == null)
         {
             Console.WriteLine("No .usmap mapping available — skipping (some assets may not deserialize).\n");

@@ -408,6 +408,7 @@ namespace FortnitePorting
         public void ApplyMapping(string usmapPath)
         {
             _cue4ParseProvider.MappingsContainer = new FileUsmapTypeMappingsProvider(usmapPath);
+            Services.Mappings.EditorMappings.Apply(_cue4ParseProvider, _rootDir, GameBuild);
             CacheRegistry.ClearAll();
             _mappedBuildVersion = _currentBuildVersion;
             _mappingAttempts = 0;

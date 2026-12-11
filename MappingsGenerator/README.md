@@ -66,6 +66,9 @@ Fortnite 43.00 では、推定を含めて約1分半です。
 
 EngineとCommonをロードし、`ConstructUClass`・`ConstructUScriptStruct`・`ConstructUEnum` をフックしてUHTの型情報を収集します。
 コンテナの要素、親クラス、列挙型を解決し、cook時に除去されるEditorOnlyプロパティを除いて書き出します。
+`--include-editor-only` を付けると EditorOnly プロパティも残します。UEFN の追加データ（optional segment、`.o.uasset`）は
+これを含む並びで保存されているため、API は Linux での自動生成時に両方を作り、エディター用を `mappings/editor/` に保存して
+その部分の読み取りにだけ使います（44.00 では EditorOnly プロパティ 5,854 個の差です）。
 圧縮後は伸長結果を照合します。API側でもCUE4Parseで検証してから保存します。
 
 APIからは `POST /api/v1/mappings/generate` で呼び出します。

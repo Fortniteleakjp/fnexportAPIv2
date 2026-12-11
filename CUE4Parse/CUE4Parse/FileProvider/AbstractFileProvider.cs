@@ -52,6 +52,7 @@ namespace CUE4Parse.FileProvider
         public ELightUnits DefaultLightUnit { get; set; } = ELightUnits.Unitless;
 
         public ITypeMappingsProvider? MappingsContainer { get; set; }
+        public ITypeMappingsProvider? EditorMappingsContainer { get; set; }
         public bool ReadScriptData { get; set; }
         public bool ReadShaderMaps { get; set; }
         public bool ReadNaniteData { get; set; }
@@ -59,6 +60,7 @@ namespace CUE4Parse.FileProvider
         public bool UseLazyPackageSerialization { get; set; } = true;
 
         public TypeMappings? MappingsForGame => MappingsContainer?.MappingsForGame;
+        public TypeMappings? EditorMappingsForGame => EditorMappingsContainer?.MappingsForGame;
 
         protected AbstractFileProvider(VersionContainer? versions = null, StringComparer? pathComparer = null)
         {
