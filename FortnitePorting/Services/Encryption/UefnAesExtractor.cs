@@ -46,6 +46,141 @@ public static class UefnAesExtractor
     private static Zlibng? _zlibng;
     private static readonly object ZlibLock = new();
 
+    /// <summary>The DLL that carries the pak AES key and that the mapping generator loads.</summary>
+    public const string CommonDllName = "UnrealEditorFortnite-Common-Win64-Shipping.dll";
+
+    // Chunk downloads of UEFN manifests. EpicManifestParser's default client gives up after 30 seconds, which a
+    // busy host (a build switch downloads GBs at once) hits: one slow chunk then failed a whole mapping.
+    private static readonly HttpClient ChunkHttp = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        UseCookies = false,
+        AutomaticDecompression = System.Net.DecompressionMethods.All,
+        ConnectTimeout = TimeSpan.FromSeconds(20),
+        MaxConnectionsPerServer = 32
+    }) { Timeout = TimeSpan.FromMinutes(3) };
+
+    // Polling for the UEFN of a new build: short requests, its own client so a long download never blocks it.
+    private static readonly HttpClient PollHttp = new() { Timeout = TimeSpan.FromSeconds(20) };
+
+    // One wait per game build, shared by the AES extraction, the DLL prefetch, the UEFN containers and the
+    // mapping generator. A wait that ends without the UEFN is dropped, so a later caller polls again.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Task<bool>>> UefnWaits = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Waits until the UEFN build of <paramref name="gameBuild"/>'s update is known (a stored manifest that
+    /// <see cref="Covers"/> it), asking fljpapi every UEFN_POLL_SECONDS (default 10) for up to
+    /// UEFN_WAIT_MINUTES (default 15). Epic usually publishes UEFN in the same minute as the game, but the
+    /// first answer after a new build can still be the previous one. True when it is there; false when the
+    /// wait ran out, or Epic already serves a newer release than the game build (an older build).
+    /// </summary>
+    public static Task<bool> WaitForUefnAsync(string rootDir, string? gameBuild, Action<string>? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(gameBuild) || VersionOf(gameBuild) == null) return Task.FromResult(false);
+        log ??= Console.WriteLine;
+        if (FindStoredManifestPath(rootDir, gameBuild, _ => { }) is { } stored && Covers(stored.Build, gameBuild))
+            return Task.FromResult(true);
+        var lazy = UefnWaits.GetOrAdd(gameBuild, b => new Lazy<Task<bool>>(() => Task.Run(() => PollForUefnAsync(rootDir, b, log))));
+        var task = lazy.Value;
+        _ = task.ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully || !t.Result) UefnWaits.TryRemove(new KeyValuePair<string, Lazy<Task<bool>>>(gameBuild, lazy));
+        }, TaskScheduler.Default);
+        return task;
+    }
+
+    private static async Task<bool> PollForUefnAsync(string rootDir, string gameBuild, Action<string> log)
+    {
+        var waitMinutes = int.TryParse(Environment.GetEnvironmentVariable("UEFN_WAIT_MINUTES"), out var m) && m >= 0 ? m : 15;
+        var interval = TimeSpan.FromSeconds(int.TryParse(Environment.GetEnvironmentVariable("UEFN_POLL_SECONDS"), out var s) && s > 0 ? s : 10);
+        var watch = Stopwatch.StartNew();
+        string? lastSeen = null;
+        while (true)
+        {
+            if (FindStoredManifestPath(rootDir, gameBuild, _ => { }) is { } stored && Covers(stored.Build, gameBuild))
+            {
+                if (lastSeen != null) log($"UEFN {stored.Build} is out ({watch.Elapsed.TotalSeconds:F0}s after the first check)");
+                return true;
+            }
+            try
+            {
+                var live = await LiveBuildAsync(PollHttp, fresh: true);
+                if (Covers(live, gameBuild))
+                {
+                    var (result, bytes) = await LoadFromBuildApiAsync(PollHttp, _ => { }, default, fresh: true);
+                    StoreManifest(rootDir, result.Build, bytes, log);
+                    log($"UEFN {result.Build} is out ({watch.Elapsed.TotalSeconds:F0}s after the first check)");
+                    if (Covers(result.Build, gameBuild)) return true;
+                }
+                else if (Version.TryParse(VersionOf(live), out var uefnVersion) && Version.TryParse(VersionOf(gameBuild), out var gameVersion)
+                         && uefnVersion > gameVersion)
+                {
+                    return false; // an older game build: its UEFN will not come any more
+                }
+                else if (live != lastSeen)
+                {
+                    log($"UEFN is still {live}; checking every {interval.TotalSeconds:F0}s for the UEFN of {gameBuild}...");
+                }
+                lastSeen = live ?? "";
+            }
+            catch (Exception ex)
+            {
+                log($"Checking the live UEFN failed: {ex.Message}");
+                lastSeen ??= "";
+            }
+            if (watch.Elapsed >= TimeSpan.FromMinutes(waitMinutes))
+            {
+                log($"No UEFN of {gameBuild} after {waitMinutes} min");
+                return false;
+            }
+            await Task.Delay(interval);
+        }
+    }
+
+    /// <summary>
+    /// Downloads the Common DLL of <paramref name="gameBuild"/>'s UEFN in the background as soon as that UEFN
+    /// is out, while the game's archives are still being registered, so the AES extraction and the mapping
+    /// generator find it on disk. A no-op when it is already cached. UEFN_PREFETCH=0 turns it off.
+    /// </summary>
+    public static void StartCommonDllPrefetch(string rootDir, string? gameBuild)
+    {
+        if (string.IsNullOrWhiteSpace(gameBuild)
+            || string.Equals(Environment.GetEnvironmentVariable("UEFN_PREFETCH"), "0", StringComparison.Ordinal)) return;
+        _ = Task.Run(async () =>
+        {
+            void Log(string msg) => Console.WriteLine($"[prefetch] {msg}");
+            try
+            {
+                if (!await WaitForUefnAsync(rootDir, gameBuild, Log)) return;
+                var watch = Stopwatch.StartNew();
+                var dl = await DownloadAsync(rootDir, PollHttp, CommonDllName, _ => { }, false, default, gameBuild);
+                Log($"Common DLL of {dl.Build} {(dl.Downloaded ? $"downloaded in {watch.Elapsed.TotalSeconds:F1}s" : "already cached")}");
+            }
+            catch (Exception ex)
+            {
+                Log($"Common DLL of {gameBuild}: {ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>Saves a manifest file, retrying (a chunk can time out on a busy host): 3 tries.</summary>
+    private static async Task SaveWithRetryAsync(FFileManifest file, string path, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await file.GetStream().SaveFileAsync(path, maxDegreeOfParallelism: Environment.ProcessorCount, cancellationToken: ct);
+                return;
+            }
+            catch (Exception ex) when (attempt < 3 && !ct.IsCancellationRequested)
+            {
+                Console.WriteLine($"  {Path.GetFileName(file.FileName)}: download failed ({ex.Message}); retrying ({attempt + 1}/3)");
+                await Task.Delay(TimeSpan.FromSeconds(3 * attempt), ct);
+            }
+        }
+    }
+
     public sealed class Result
     {
         public string AppName { get; set; } = UefnAesExtractor.AppName;
@@ -141,6 +276,7 @@ public static class UefnAesExtractor
         var manifest = FBuildPatchAppManifest.Deserialize(bytes, o =>
         {
             o.ChunkBaseUrl = ChunkBaseUrl;
+            o.Client = ChunkHttp;
             o.Decompressor = ManifestZlibngDotNetDecompressor.Decompress;
             o.DecompressorState = GetZlibng();
             o.ChunkCacheDirectory = chunkCacheDir;
@@ -232,6 +368,7 @@ public static class UefnAesExtractor
         var manifest = FBuildPatchAppManifest.Deserialize(manifestBytes, o =>
         {
             o.ChunkBaseUrl = ChunkBaseUrl;
+            o.Client = ChunkHttp;
             o.Decompressor = ManifestZlibngDotNetDecompressor.Decompress;
             o.DecompressorState = GetZlibng();
             o.CacheChunksAsIs = false;
@@ -252,7 +389,7 @@ public static class UefnAesExtractor
                 log($"  {rel}: reused {cached}");
                 continue;
             }
-            await file.GetStream().SaveFileAsync(local, maxDegreeOfParallelism: Environment.ProcessorCount, cancellationToken: ct);
+            await SaveWithRetryAsync(file, local, ct);
             downloaded += file.FileSize;
         }
         return (files, downloaded);
@@ -299,6 +436,7 @@ public static class UefnAesExtractor
         var manifest = FBuildPatchAppManifest.Deserialize(manifestBytes, o =>
         {
             o.ChunkBaseUrl = ChunkBaseUrl;
+            o.Client = ChunkHttp;
             o.Decompressor = ManifestZlibngDotNetDecompressor.Decompress;
             o.DecompressorState = GetZlibng();
             o.ChunkCacheDirectory = chunkCacheDir;
@@ -309,14 +447,31 @@ public static class UefnAesExtractor
     }
 
     /// <summary>
+    /// The build API's elements[0]. With <paramref name="fresh"/> a throwaway query parameter is added, so
+    /// fljpapi's 30-second response cache cannot hand back the previous UEFN right after an update.
+    /// </summary>
+    private static async Task<JObject> LiveElementAsync(HttpClient http, bool fresh, CancellationToken ct)
+    {
+        var url = fresh
+            ? UefnBuildApiUrl + (UefnBuildApiUrl.Contains('?') ? "&" : "?") + "_=" + DateTime.UtcNow.Ticks
+            : UefnBuildApiUrl;
+        var json = await http.GetStringAsync(url, ct);
+        return (JObject.Parse(json)["elements"] as JArray)?.OfType<JObject>().FirstOrDefault()
+               ?? throw new InvalidOperationException($"{UefnBuildApiUrl} returned no build.");
+    }
+
+    /// <summary>The build Epic serves for UEFN now (no manifest download).</summary>
+    private static async Task<string?> LiveBuildAsync(HttpClient http, bool fresh, CancellationToken ct = default)
+        => (string?)(await LiveElementAsync(http, fresh, ct))["buildVersion"];
+
+    /// <summary>
     /// fljpapi /api/v3/build?platform=Windows&amp;app=uefn → elements[0]: build version, the manifest's SHA-1 and
     /// signed manifest URLs on several CDNs. Each URL is tried in turn; the file must match the hash.
     /// </summary>
-    private static async Task<(Result, byte[])> LoadFromBuildApiAsync(HttpClient http, Action<string> log, CancellationToken ct)
+    private static async Task<(Result, byte[])> LoadFromBuildApiAsync(HttpClient http, Action<string> log, CancellationToken ct,
+        bool fresh = false)
     {
-        var json = await http.GetStringAsync(UefnBuildApiUrl, ct);
-        var element = (JObject.Parse(json)["elements"] as JArray)?.OfType<JObject>().FirstOrDefault()
-            ?? throw new InvalidOperationException($"{UefnBuildApiUrl} returned no build.");
+        var element = await LiveElementAsync(http, fresh, ct);
 
         var result = new Result
         {
@@ -455,8 +610,7 @@ public static class UefnAesExtractor
             try
             {
                 log("Downloading via manifest chunks...");
-                var stream = file.GetStream();
-                await stream.SaveFileAsync(localPath + ".part", maxDegreeOfParallelism: Environment.ProcessorCount, cancellationToken: ct);
+                await SaveWithRetryAsync(file, localPath + ".part", ct);
                 File.Move(localPath + ".part", localPath, true);
                 dl.Downloaded = true;
                 log($"Download complete: {localPath}");

@@ -17,6 +17,7 @@ namespace FortnitePorting.Services;
 public sealed class BackupWarmupService : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MaxHold = TimeSpan.FromMinutes(15);
     private readonly ILogger<BackupWarmupService> _logger;
 
     public BackupWarmupService(ILogger<BackupWarmupService> logger) => _logger = logger;
@@ -38,11 +39,21 @@ public sealed class BackupWarmupService : BackgroundService
             return;
         }
 
+        // Right after a build switch the mapping generator downloads GBs of DLLs: mounting the previous build and
+        // writing the backup beside it slowed the whole process down until its downloads timed out. Hold off while
+        // it runs, for at most MaxHold, then go on either way.
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var held = false;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                if (!ProviderReloadGate.Instance.IsReloading)
+                if (Mappings.WineMappingGenerator.IsBusy && started.Elapsed < MaxHold)
+                {
+                    if (!held) _logger.LogInformation("Backup warm-up waits for the mapping generator");
+                    held = true;
+                }
+                else if (!ProviderReloadGate.Instance.IsReloading)
                 {
                     var mounted = await MountedBuildAsync(http, baseUrl, stoppingToken);
                     // Asked on every round, not once per build: the list writes the backup again when more files
