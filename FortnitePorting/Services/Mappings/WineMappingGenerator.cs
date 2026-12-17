@@ -96,9 +96,11 @@ public static class WineMappingGenerator
             catch (Exception ex)
             {
                 Console.WriteLine($"[mapgen] {gameBuild}: {ex.Message}");
-                // Only an editor mapping was wanted: wait before downloading the DLLs again. A missing game
-                // mapping is retried as before (a new build's UEFN may simply not be out yet).
+                // Only an editor mapping was wanted: wait before downloading the DLLs again.
                 if (!needGame && editorTarget != null) EditorFailedUntil[gameBuild] = DateTime.UtcNow + EditorRetryAfter;
+                // A missing game mapping is tried again by itself. Nothing else asks for it again before the next
+                // restart or build, so without this a single timeout left the build on the previous mapping.
+                if (needGame) ScheduleRetry(provider, rootDir, gameBuild, key);
             }
             finally
             {
@@ -106,6 +108,33 @@ public static class WineMappingGenerator
                 Running.TryRemove(key, out Task? _);
             }
         }));
+    }
+
+    private static readonly ConcurrentDictionary<string, int> Retries = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Whether a mapping is being generated (or waits for its turn).</summary>
+    public static bool IsBusy => !Running.IsEmpty;
+
+    /// <summary>
+    /// Asks for <paramref name="gameBuild"/>'s mapping again after MAPGEN_RETRY_MINUTES (default 3), at most
+    /// MAPGEN_RETRIES times (default 10), unless the provider has moved to another build meanwhile.
+    /// </summary>
+    private static void ScheduleRetry(IFileProvider provider, string rootDir, string gameBuild, string key)
+    {
+        var max = int.TryParse(Environment.GetEnvironmentVariable("MAPGEN_RETRIES"), out var r) && r >= 0 ? r : 10;
+        var minutes = int.TryParse(Environment.GetEnvironmentVariable("MAPGEN_RETRY_MINUTES"), out var m) && m > 0 ? m : 3;
+        var attempt = Retries.AddOrUpdate(key, 1, (_, n) => n + 1);
+        if (attempt > max)
+        {
+            Console.WriteLine($"[mapgen] {gameBuild}: giving up after {max} retries (restart, or a new build, tries again)");
+            return;
+        }
+        Console.WriteLine($"[mapgen] {gameBuild}: retrying in {minutes} min ({attempt}/{max})");
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromMinutes(minutes));
+            EnsureAsync(provider, rootDir, gameBuild);
+        });
     }
 
     /// <summary>Downloads the DLLs of <paramref name="gameBuild"/> and writes the mappings asked for (either may be
@@ -117,6 +146,9 @@ public static class WineMappingGenerator
         Log($"Generating the {(target != null && editorTarget != null ? "game and editor mappings" : target != null ? "mapping" : "editor mapping")} " +
             $"of {gameBuild} from the UEFN DLLs (wine)...");
 
+        // Right after a game update Epic can still serve the previous release's UEFN for a moment: wait for this
+        // update's (shared with the AES extraction) instead of giving up on the first answer.
+        await UefnAesExtractor.WaitForUefnAsync(rootDir, gameBuild, Log);
         var uefn = await UefnAesExtractor.GetManifestForGameAsync(rootDir, Http, gameBuild, Log, allowNewer: true)
                    ?? throw new InvalidOperationException("no UEFN manifest of this release (Epic serves a newer one; put the right one in uefn_manifests/)");
 

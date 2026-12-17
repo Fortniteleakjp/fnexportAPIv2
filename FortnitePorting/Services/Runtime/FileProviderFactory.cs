@@ -86,6 +86,9 @@ public static class FileProviderFactory
         GC.WaitForPendingFinalizers();
         GC.Collect();
 
+        // The UEFN Common DLL (main AES key, mapping generator) downloads beside the archive registration below.
+        UefnAesExtractor.StartCommonDllPrefetch(rootDir, manifestService.GameBuild);
+
         // 7. Load the encryption keys
         EncryptionKeyLoader.LoadEncryptionKeysAsync(provider, rootDir, manifestService.GameBuild).GetAwaiter().GetResult();
 

@@ -70,6 +70,12 @@ public static class VfsLoader
         try
         {
             Console.WriteLine("\n=== Adding UEFN (Fortnite_Studio) containers ===");
+            // Right after a game update the UEFN of that update may still be a few seconds away: wait a little
+            // for it (UEFN_CONTAINER_WAIT_SECONDS, default 60) rather than mount the previous one.
+            var waitSeconds = int.TryParse(Environment.GetEnvironmentVariable("UEFN_CONTAINER_WAIT_SECONDS"), out var w) && w >= 0 ? w : 60;
+            var uefnWait = UefnAesExtractor.WaitForUefnAsync(AppPaths.ProjectRoot, gameBuild, msg => Console.WriteLine($"  {msg}"));
+            if (!uefnWait.Wait(TimeSpan.FromSeconds(waitSeconds)))
+                Console.WriteLine($"  The UEFN of {gameBuild} is not out after {waitSeconds}s; using the newest one there is");
             var fetched = UefnAesExtractor
                 .GetMountableManifestAsync(AppPaths.ProjectRoot, UefnHttp, gameBuild, Console.WriteLine)
                 .GetAwaiter().GetResult();
@@ -90,6 +96,15 @@ public static class VfsLoader
                 .ToList();
             Console.WriteLine($"  UEFN build {uefn.Build}: registering {containers.Count} container(s)");
 
+            // The .utoc files are read whole when registered: fetch them side by side first (one by one this was
+            // most of the 40 seconds). The .pak files are left as streams: only their index is read.
+            static bool IsToc(FFileManifest f) => f.FileName.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase);
+            var tocFiles = containers.Where(f => IsToc(f) && f.FileSize > 0).ToList();
+            var tocBytes = DownloadAll(tocFiles);
+            var prefetched = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < tocFiles.Count; i++)
+                if (tocBytes[i] is { } bytes) prefetched[tocFiles[i].FileName] = bytes;
+
             int ok = 0;
             foreach (var fileManifest in containers)
             {
@@ -102,7 +117,10 @@ public static class VfsLoader
                         Console.WriteLine($"  ✗ {Path.GetFileName(fileManifest.FileName)}: no ucas");
                         continue;
                     }
-                    provider.RegisterVfs(fileManifest.FileName, [fileManifest.GetStream()],
+                    Stream containerStream = prefetched.TryGetValue(fileManifest.FileName, out var tocData)
+                        ? new MemoryStream(tocData, writable: false)
+                        : fileManifest.GetStream();
+                    provider.RegisterVfs(fileManifest.FileName, [containerStream],
                         new Func<string, FArchive>(it =>
                         {
                             var file = uefn.Manifest.FindFile(it)
@@ -156,18 +174,16 @@ public static class VfsLoader
         var tocs = manifest.Files
             .Where(x => x.FileName.EndsWith(".uondemandtoc", StringComparison.OrdinalIgnoreCase))
             .ToList();
+        // Downloaded side by side (one by one this took over 2.5 minutes for 47 TOCs), registered in order.
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var downloaded = DownloadAll(tocs);
         int ok = 0, failed = 0;
-        foreach (var fileManifest in tocs)
+        for (var i = 0; i < tocs.Count; i++)
         {
+            var fileManifest = tocs[i];
             try
             {
-                byte[] data;
-                using (var stream = fileManifest.GetStream())
-                using (var buffer = new MemoryStream())
-                {
-                    stream.CopyTo(buffer);
-                    data = buffer.ToArray();
-                }
+                var data = downloaded[i] ?? ReadAll(fileManifest);
                 var chunkToc = new IoChunkToc(new FByteArchive(fileManifest.FileName, data, provider.Versions));
                 provider.RegisterVfs(chunkToc);
                 ok++;
@@ -178,7 +194,36 @@ public static class VfsLoader
                 Console.WriteLine($"  ✗ on-demand TOC {Path.GetFileName(fileManifest.FileName)}: {ex.GetType().Name}: {ex.Message}");
             }
         }
-        Console.WriteLine($"On-demand TOCs: {ok} registered, {failed} failed (of {tocs.Count})");
+        Console.WriteLine($"On-demand TOCs: {ok} registered, {failed} failed (of {tocs.Count}) in {watch.Elapsed.TotalSeconds:F1}s");
+    }
+
+    /// <summary>How many manifest files are fetched at once (VFS_PARALLEL, default 12).</summary>
+    private static int DownloadParallelism =>
+        int.TryParse(Environment.GetEnvironmentVariable("VFS_PARALLEL"), out var n) && n > 0 ? n : 12;
+
+    /// <summary>A manifest file's bytes (downloaded from the CDN, or read from the chunk cache).</summary>
+    private static byte[] ReadAll(FFileManifest file)
+    {
+        using var stream = file.GetStream();
+        using var buffer = new MemoryStream((int)Math.Clamp(file.FileSize, 0, int.MaxValue));
+        stream.CopyTo(buffer);
+        return buffer.ToArray();
+    }
+
+    /// <summary>
+    /// The bytes of <paramref name="files"/>, fetched side by side, in the same order; null for one that failed
+    /// (the caller reads it again on its own: two files can share a chunk of the cache).
+    /// </summary>
+    private static byte[]?[] DownloadAll(IReadOnlyList<FFileManifest> files)
+    {
+        var results = new byte[]?[files.Count];
+        if (files.Count == 0) return results;
+        Parallel.For(0, files.Count, new ParallelOptions { MaxDegreeOfParallelism = DownloadParallelism }, i =>
+        {
+            try { results[i] = ReadAll(files[i]); }
+            catch { results[i] = null; }
+        });
+        return results;
     }
 
     /// <summary>

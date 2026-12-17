@@ -62,6 +62,10 @@ public static class EncryptionKeyLoader
             try
             {
                 Console.WriteLine("Extracting the main AES key from the UEFN build (manifest via fljpapi, files from Epic)...");
+                // The previous UEFN would only give the previous key: wait for this update's (usually out in
+                // the same minute; the prefetch started at boot is normally already downloading its DLL).
+                if (!await UefnAesExtractor.WaitForUefnAsync(rootDir, gameBuild, msg => Console.WriteLine($"  {msg}")))
+                    Console.WriteLine($"  No UEFN of {gameBuild} yet; trying the live one");
                 var dl = await UefnAesExtractor.DownloadAsync(rootDir, _httpClient, CommonDll, msg => Console.WriteLine($"  {msg}"), false, default, gameBuild);
                 var fetched = started.Elapsed.TotalSeconds;
                 var candidates = AesImmediateScanner.OrderCandidates(null, null, AesImmediateScanner.FindInFile(dl.LocalPath));
