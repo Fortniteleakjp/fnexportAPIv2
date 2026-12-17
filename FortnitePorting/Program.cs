@@ -44,6 +44,7 @@ app.UseApiEndpoints();
 if (boot != null) boot.DisposeAsync().AsTask().GetAwaiter().GetResult();
 
 Console.WriteLine($"\n✓ Server ready to start");
+UpdateTiming.Mark("server-ready");
 Console.WriteLine($"Listening on http://0.0.0.0:{port}");
 Console.WriteLine($"Swagger UI:  http://localhost:{port}/swagger\n");
 app.Run();

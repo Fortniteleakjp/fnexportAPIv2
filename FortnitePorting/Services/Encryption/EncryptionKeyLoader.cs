@@ -37,6 +37,7 @@ public static class EncryptionKeyLoader
     public static async Task LoadEncryptionKeysAsync(DefaultFileProvider provider, string rootDir, string? gameBuild = null)
     {
         if (string.IsNullOrEmpty(rootDir)) rootDir = AppPaths.ProjectRoot;
+        var stepWatch = System.Diagnostics.Stopwatch.StartNew();
 
         // The build's own mapping is generated from the same UEFN build, so it starts now, beside the key
         // extraction (they share the Common DLL download), instead of after the archives are mounted.
@@ -108,6 +109,9 @@ public static class EncryptionKeyLoader
             provider.SubmitKey(MainGuid, new FAesKey(mainKey));
             loaded++;
             Console.WriteLine($"✓ Main AES key from {source}");
+            // Only the call that checks the key against the archives counts (the first one, before they are
+            // registered, takes aes.json as it is).
+            if (needsMain) UpdateTiming.Mark("main-key", gameBuild, $"from {source}, {stepWatch.Elapsed.TotalSeconds:F1}s in this step");
         }
         catch (Exception ex)
         {

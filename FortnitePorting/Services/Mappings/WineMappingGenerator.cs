@@ -227,6 +227,7 @@ public static class WineMappingGenerator
                 var seconds = await RunGeneratorAsync(win64Dir, target, editorOnly: false);
                 Log($"✓ {Path.GetFileName(target)}: download {downloadSeconds:F1}s, generation {seconds:F1}s, " +
                     $"total {watch.Elapsed.TotalSeconds:F1}s (UEFN {uefn.Build}); switching to it");
+                UpdateTiming.Mark("mapping", gameBuild, $"download {downloadSeconds:F1}s, generation {seconds:F1}s");
             }
             if (editorTarget != null)
             {
@@ -235,6 +236,7 @@ public static class WineMappingGenerator
                     var seconds = await RunGeneratorAsync(win64Dir, editorTarget, editorOnly: true);
                     Log($"✓ editor/{Path.GetFileName(editorTarget)} (with the editor-only properties): generation {seconds:F1}s, " +
                         $"total {watch.Elapsed.TotalSeconds:F1}s (UEFN {uefn.Build})");
+                    UpdateTiming.Mark("editor-mapping", gameBuild, $"generation {seconds:F1}s");
                 }
                 catch (Exception ex) when (target != null)
                 {
@@ -249,6 +251,7 @@ public static class WineMappingGenerator
             try { Directory.Delete(binRoot, true); } catch { }
         }
         if (provider != null) FileProviderFactory.ReloadMappings(provider, rootDir, gameBuild);
+        UpdateTiming.Summarize("mapping", gameBuild);
     }
 
     /// <summary>Runs the generator on the DLLs in <paramref name="win64Dir"/> and saves the mapping as

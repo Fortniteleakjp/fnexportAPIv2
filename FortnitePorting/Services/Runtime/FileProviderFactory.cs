@@ -86,6 +86,8 @@ public static class FileProviderFactory
         GC.WaitForPendingFinalizers();
         GC.Collect();
 
+        UpdateTiming.Mark("new-process", manifestService.GameBuild, "the restarted process has the manifest");
+
         // The UEFN Common DLL (main AES key, mapping generator) downloads beside the archive registration below.
         UefnAesExtractor.StartCommonDllPrefetch(rootDir, manifestService.GameBuild);
 

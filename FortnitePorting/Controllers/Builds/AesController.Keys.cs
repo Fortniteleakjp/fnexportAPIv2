@@ -86,10 +86,19 @@ public partial class AesController
             .OrderBy(archive => archive.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
+        var mainKey = GetLoadedKey(vfsProvider, new CUE4Parse.UE4.Objects.Core.Misc.FGuid(0, 0, 0, 0)) ?? string.Empty;
+        if (mainKey.Length > 0)
+        {
+            // The first answer with the new build's key: fljpbot asks every 5 seconds and posts it right away.
+            UpdateTiming.Mark("aes-keys-served", _manifestService.GameBuild,
+                $"first /api/v1/aes/keys answer, {dynamicKeys.Count} dynamic key(s); fljpbot posts within ~5 s");
+            UpdateTiming.Summarize("aes", _manifestService.GameBuild);
+        }
+
         return Ok(new ArchiveKeysResponse
         {
             Version = _manifestService.GameVersion,
-            MainKey = GetLoadedKey(vfsProvider, new CUE4Parse.UE4.Objects.Core.Misc.FGuid(0, 0, 0, 0)) ?? string.Empty,
+            MainKey = mainKey,
             DynamicKeys = dynamicKeys,
             Unloaded = unloaded
         });
