@@ -59,6 +59,7 @@ namespace FortnitePorting
         private string _appliedManifestId = string.Empty;      // manifest whose VFS files are currently mounted
         private string _mappedBuildVersion = string.Empty;   // build whose .usmap is currently applied
         private int _mappingAttempts;                          // retries for the current build's mapping
+        private DateTime? _lastUnchangedCheckAt;               // last poll that saw no new build (UpdateTiming)
         private const int MaxMappingAttemptsPerBuild = 120;    // ~1h at 30s, then stop retrying
 
         public ManifestService(IFileProvider cue4ParseProvider, string cacheDirectory, Zlibng zlibng, string rootDir,
@@ -270,11 +271,15 @@ namespace FortnitePorting
                     (buildInfo.BuildVersion != _currentBuildVersion || GetManifestId(buildInfo) != ManifestId))
                 {
                     Console.WriteLine($"Detected a new build: {_currentBuildVersion} -> {buildInfo.BuildVersion} (manifest {GetManifestId(buildInfo)})");
+                    if (buildInfo.BuildVersion != _currentBuildVersion)
+                        UpdateTiming.Detected(_currentBuildVersion, buildInfo.BuildVersion, _lastUnchangedCheckAt);
                     await DownloadAndLoadManifestAsync(buildInfo);   // reuses the build info just fetched
+                    UpdateTiming.Mark("manifest", buildInfo.BuildVersion);
                 }
                 else
                 {
                     Console.WriteLine($"Build version is unchanged: {_currentBuildVersion}");
+                    _lastUnchangedCheckAt = DateTime.UtcNow;
                 }
 
                 // Apply the build the manifest now describes. An update rewrites the existing containers,
@@ -329,6 +334,7 @@ namespace FortnitePorting
                 && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("INVOCATION_ID")))
             {
                 Console.WriteLine($"New build {target}: restarting to load it in a fresh process.");
+                UpdateTiming.Mark("restart", target);
                 Console.Out.Flush();
                 Environment.Exit(0);
             }

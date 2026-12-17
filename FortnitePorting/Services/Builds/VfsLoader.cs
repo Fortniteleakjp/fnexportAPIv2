@@ -309,6 +309,8 @@ public static class VfsLoader
         }
 
         // Mount only once after all VFS have been registered
+        var build = manifest.Meta.BuildVersion;
+        UpdateTiming.Mark("game-archives", build, $"{successCount} registered");
         try
         {
             // Register the .ini files before mounting
@@ -316,17 +318,20 @@ public static class VfsLoader
 
             // Register the on-demand TOCs (.uondemandtoc) so their containers mount with the rest
             LoadOnDemandTocs(provider, manifest);
+            UpdateTiming.Mark("on-demand-tocs", build);
 
             // Add UEFN's editor-only containers (VKTemplates etc.), so they mount and get keys in the same
             // pass as the game. They are a strict superset by name (no overlap with the game's containers).
-            RegisterUefnVfs(provider, manifest.Meta.BuildVersion);
+            RegisterUefnVfs(provider, build);
+            UpdateTiming.Mark("uefn-containers", build);
 
             // Retrieve and apply encryption keys before mounting
-            EncryptionKeyLoader.LoadEncryptionKeysAsync(provider, "", manifest.Meta.BuildVersion).GetAwaiter().GetResult();
+            EncryptionKeyLoader.LoadEncryptionKeysAsync(provider, "", build).GetAwaiter().GetResult();
 
             Console.WriteLine("\nAll VFS registration complete. Starting mount...");
             provider.Mount();
             Console.WriteLine("✓ All VFS mounting completed.");
+            UpdateTiming.Mark("mounted", build);
 
             // Reads DefaultGame/DefaultEngine.ini. Without it the engine console variables such as
             // r.SkeletalMesh.KeepMobileMinLODSettingOnDesktop stay unset and every skeletal mesh of this

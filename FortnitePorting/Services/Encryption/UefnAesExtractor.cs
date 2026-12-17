@@ -79,7 +79,10 @@ public static class UefnAesExtractor
         if (string.IsNullOrWhiteSpace(gameBuild) || VersionOf(gameBuild) == null) return Task.FromResult(false);
         log ??= Console.WriteLine;
         if (FindStoredManifestPath(rootDir, gameBuild, _ => { }) is { } stored && Covers(stored.Build, gameBuild))
+        {
+            UpdateTiming.Mark("uefn-available", gameBuild, $"{stored.Build} (already stored)");
             return Task.FromResult(true);
+        }
         var lazy = UefnWaits.GetOrAdd(gameBuild, b => new Lazy<Task<bool>>(() => Task.Run(() => PollForUefnAsync(rootDir, b, log))));
         var task = lazy.Value;
         _ = task.ContinueWith(t =>
@@ -100,6 +103,7 @@ public static class UefnAesExtractor
             if (FindStoredManifestPath(rootDir, gameBuild, _ => { }) is { } stored && Covers(stored.Build, gameBuild))
             {
                 if (lastSeen != null) log($"UEFN {stored.Build} is out ({watch.Elapsed.TotalSeconds:F0}s after the first check)");
+                UpdateTiming.Mark("uefn-available", gameBuild, $"{stored.Build} (stored)");
                 return true;
             }
             try
@@ -110,6 +114,8 @@ public static class UefnAesExtractor
                     var (result, bytes) = await LoadFromBuildApiAsync(PollHttp, _ => { }, default, fresh: true);
                     StoreManifest(rootDir, result.Build, bytes, log);
                     log($"UEFN {result.Build} is out ({watch.Elapsed.TotalSeconds:F0}s after the first check)");
+                    UpdateTiming.Mark("uefn-available", gameBuild,
+                        $"{result.Build}{(lastSeen != null ? $", {watch.Elapsed.TotalSeconds:F0}s after the first check" : "")}");
                     if (Covers(result.Build, gameBuild)) return true;
                 }
                 else if (Version.TryParse(VersionOf(live), out var uefnVersion) && Version.TryParse(VersionOf(gameBuild), out var gameVersion)
@@ -120,6 +126,7 @@ public static class UefnAesExtractor
                 else if (live != lastSeen)
                 {
                     log($"UEFN is still {live}; checking every {interval.TotalSeconds:F0}s for the UEFN of {gameBuild}...");
+                    UpdateTiming.Mark("uefn-still-old", gameBuild, $"Epic still serves {live}");
                 }
                 lastSeen = live ?? "";
             }
@@ -155,6 +162,7 @@ public static class UefnAesExtractor
                 var watch = Stopwatch.StartNew();
                 var dl = await DownloadAsync(rootDir, PollHttp, CommonDllName, _ => { }, false, default, gameBuild);
                 Log($"Common DLL of {dl.Build} {(dl.Downloaded ? $"downloaded in {watch.Elapsed.TotalSeconds:F1}s" : "already cached")}");
+                UpdateTiming.Mark("common-dll", gameBuild, dl.Downloaded ? $"downloaded in {watch.Elapsed.TotalSeconds:F1}s" : "already cached");
             }
             catch (Exception ex)
             {
